@@ -18,6 +18,7 @@ func fill(tb testing.TB, s *Store, ns Namespace, n int) {
 			Trust:  Sourced,
 			AsOf:   "2026-10-20",
 			Source: &Source{System: "sidenote", Ref: fmt.Sprintf("blk-%d", i), Version: "v1"},
+			Quote:  fmt.Sprintf("Release %d moves the checkout before the freeze.", i%40),
 			Author: Author{Kind: Proposer, ID: "intake"},
 		}
 		if i%10 == 9 && prev != "" {
@@ -135,6 +136,7 @@ func fillHistory(tb testing.TB, s *Store, ns Namespace, n int) {
 			Trust:  Sourced,
 			AsOf:   "2026-10-20",
 			Source: &Source{System: "sidenote", Ref: fmt.Sprintf("blk-%d", i), Version: "v1"},
+			Quote:  fmt.Sprintf("Release %d moves the checkout before the freeze.", i%40),
 			Author: Author{Kind: Proposer, ID: "intake"},
 		}
 		if i%4 == 1 {

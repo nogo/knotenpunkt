@@ -113,6 +113,7 @@ type Source struct {
 
 // Claim is one fact with its trust, source and the date it became true.
 // Retracted names the claim this one retracts; a retraction is never live itself.
+// Quote is the source's own words; a proposal with a source needs one.
 // Namespace is where the claim lives; a Store sets it on every claim it returns
 // and never writes it. ID is the hash of the claim's content (contentID): leave
 // it empty, or it must match. RecordedAt is always set by the store.
@@ -223,6 +224,8 @@ func validClaim(c Claim, isLive func(id string) bool) error {
 		}
 	} else if c.Source.System == "" || c.Source.Ref == "" {
 		return invalid("source needs a system and a ref")
+	} else if c.Author.Kind == Proposer && strings.TrimSpace(c.Quote) == "" {
+		return invalid("proposed claim with a source has no quote")
 	}
 	if err := validRefs("supersedes", c.Supersedes, isLive); err != nil {
 		return err

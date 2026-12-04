@@ -96,3 +96,11 @@ Counts describe read claim records, confirmed claim identifiers, live claims, an
 - **No model, no index:** Due reads the live set and the proposals once, so the same log gives the same list.
 - **`Trusts` lists the six trust values in the claim system's order,** for hosts that check a trust they are given.
 - **Checked by** `TestDueListsWhatNeedsALookInOrder` and `TestDueWithoutWhatTheCallerKnowsLeavesThoseOut`.
+
+## Decided 2026-12-04 — a proposal quotes its source
+
+- **A proposed claim with a source needs a `quote`: the source's own words, more than white space.** A rule at write time, like the others; a log already written replays unchanged.
+- Why: a writer that turns words into a claim drops what the words showed. Note writers turned "I am working at X" into "works at X" in 210 of 381 pairs, never the reverse, and readers then acted on the fact without asking more often (arXiv 2609.36457). An instruction to keep the tense did not fix it; a record that kept the user's words beside the fact did. The quote is also what the owner reads before confirming, and what decide can judge against.
+- Only proposals. A user's own claim may skip the quote, because the user is the one who read the source. A claim without a source has nothing to quote.
+- Rejected: a quote on every sourced claim, which would make the owner copy text into a claim they wrote themselves; checking that the quote appears in the source, because the source is opaque here and its owning system checks it.
+- **Checked by** `TestAppendRefusesBrokenRules` ("proposal no quote", "proposal blank quote") and `TestAppendAcceptsWhatTheRulesAllow` ("user's claim without quote", "proposal without source").

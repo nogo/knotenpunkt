@@ -62,7 +62,9 @@ func loadSynthetic(t *testing.T) (*Store, map[string]string) {
 				c := Claim{Text: rec.Text, Trust: rec.Trust, AsOf: rec.AsOf, Party: rec.Party,
 					Attributed: rec.Attributed, Supersedes: supersedes, Author: bot}
 				if rec.Source != nil {
+					// The synthetic vault holds no quotes; its text stands in.
 					c.Source = &Source{System: "sidenote", Ref: rec.Source.Ref, Version: rec.Source.Version}
+					c.Quote = rec.Text
 				}
 				ids[rec.ID] = put(t, s, ns, c).ID
 				where[rec.ID] = ns

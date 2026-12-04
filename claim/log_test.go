@@ -25,8 +25,9 @@ func openLog(t *testing.T) (*nsLog, string) {
 	return l, path
 }
 
+// sourced quotes its own text, so a proposal passes the quote rule.
 func sourced(text string, a Author) Claim {
-	return Claim{Text: text, Trust: Sourced, AsOf: "2026-01-15", Source: block, Author: a}
+	return Claim{Text: text, Trust: Sourced, AsOf: "2026-01-15", Source: block, Quote: text, Author: a}
 }
 
 func mustAppend(t *testing.T, l *nsLog, c Claim) Claim {
@@ -51,23 +52,25 @@ func TestAppendRefusesBrokenRules(t *testing.T) {
 	base := mustAppend(t, l, sourced("ACME runs OrderApp in production", jane))
 
 	tests := map[string]func(c *Claim){
-		"short text":          func(c *Claim) { c.Text = "too short" },
-		"unknown trust":       func(c *Claim) { c.Trust = "certain" },
-		"asof with a time":    func(c *Claim) { c.AsOf = "2026-01-15T10:00:00Z" },
-		"asof not a date":     func(c *Claim) { c.AsOf = "2026-13-01" },
-		"asof unpadded":       func(c *Claim) { c.AsOf = "2026-1-5" },
-		"committed no party":  func(c *Claim) { c.Trust = Committed },
-		"contested no link":   func(c *Claim) { c.Trust = Contested },
-		"sourced no source":   func(c *Claim) { c.Source = nil },
-		"source no ref":       func(c *Claim) { c.Source = &Source{System: "sidenote"} },
-		"unknown author kind": func(c *Claim) { c.Author.Kind = "robot" },
-		"supersedes unknown":  func(c *Claim) { c.Supersedes = []string{"nope"} },
-		"supersedes empty":    func(c *Claim) { c.Supersedes = []string{""} },
-		"supersedes repeated": func(c *Claim) { c.Supersedes = []string{base.ID, base.ID} },
-		"challenges unknown":  func(c *Claim) { c.Challenges = []string{"nope"} },
-		"challenges repeated": func(c *Claim) { c.Challenges = []string{base.ID, base.ID} },
-		"retracts unknown":    func(c *Claim) { c.Retracted = "nope" },
-		"duplicate id":        func(c *Claim) { c.ID = base.ID },
+		"short text":           func(c *Claim) { c.Text = "too short" },
+		"unknown trust":        func(c *Claim) { c.Trust = "certain" },
+		"asof with a time":     func(c *Claim) { c.AsOf = "2026-01-15T10:00:00Z" },
+		"asof not a date":      func(c *Claim) { c.AsOf = "2026-13-01" },
+		"asof unpadded":        func(c *Claim) { c.AsOf = "2026-1-5" },
+		"committed no party":   func(c *Claim) { c.Trust = Committed },
+		"contested no link":    func(c *Claim) { c.Trust = Contested },
+		"sourced no source":    func(c *Claim) { c.Source = nil },
+		"source no ref":        func(c *Claim) { c.Source = &Source{System: "sidenote"} },
+		"unknown author kind":  func(c *Claim) { c.Author.Kind = "robot" },
+		"supersedes unknown":   func(c *Claim) { c.Supersedes = []string{"nope"} },
+		"supersedes empty":     func(c *Claim) { c.Supersedes = []string{""} },
+		"supersedes repeated":  func(c *Claim) { c.Supersedes = []string{base.ID, base.ID} },
+		"challenges unknown":   func(c *Claim) { c.Challenges = []string{"nope"} },
+		"challenges repeated":  func(c *Claim) { c.Challenges = []string{base.ID, base.ID} },
+		"retracts unknown":     func(c *Claim) { c.Retracted = "nope" },
+		"duplicate id":         func(c *Claim) { c.ID = base.ID },
+		"proposal no quote":    func(c *Claim) { c.Author, c.Text, c.Quote = bot, "Jane Roe owns the OrderApp roadmap", "" },
+		"proposal blank quote": func(c *Claim) { c.Author, c.Text, c.Quote = bot, "Jane Roe owns the OrderApp backlog", " \n" },
 	}
 	for name, mutate := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -95,10 +98,12 @@ func TestAppendAcceptsWhatTheRulesAllow(t *testing.T) {
 	l, _ := openLog(t)
 	base := mustAppend(t, l, sourced("ACME runs OrderApp in production", jane))
 	for name, c := range map[string]Claim{
-		"unverified without source": {Text: "ACME may move to a new vendor", Trust: Unverified, AsOf: "2026-02-01", Author: jane},
-		"position without source":   {Text: "We prefer OrderApp over the old tool", Trust: Position, AsOf: "2026-02-01", Author: jane},
-		"committed with party":      {Text: "Jane Roe promised delivery by June", Trust: Committed, AsOf: "2026-02-01", Party: "Jane Roe", Source: block, Author: jane},
-		"contested with challenge":  {Text: "OrderApp does not run at ACME", Trust: Contested, AsOf: "2026-02-01", Source: block, Challenges: []string{base.ID}, Author: jane},
+		"unverified without source":  {Text: "ACME may move to a new vendor", Trust: Unverified, AsOf: "2026-02-01", Author: jane},
+		"position without source":    {Text: "We prefer OrderApp over the old tool", Trust: Position, AsOf: "2026-02-01", Author: jane},
+		"committed with party":       {Text: "Jane Roe promised delivery by June", Trust: Committed, AsOf: "2026-02-01", Party: "Jane Roe", Source: block, Author: jane},
+		"contested with challenge":   {Text: "OrderApp does not run at ACME", Trust: Contested, AsOf: "2026-02-01", Source: block, Challenges: []string{base.ID}, Author: jane},
+		"user's claim without quote": {Text: "ACME hosts OrderApp in Frankfurt", Trust: Sourced, AsOf: "2026-02-01", Source: block, Author: jane},
+		"proposal without source":    {Text: "ACME may hire a second vendor", Trust: Unverified, AsOf: "2026-02-01", Author: bot},
 	} {
 		if _, err := l.Append(c, nil); err != nil {
 			t.Errorf("%s: %v", name, err)
