@@ -3,6 +3,7 @@ package claim
 import (
 	"fmt"
 	"iter"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -344,4 +345,113 @@ func (s *Store) Recall(ns Namespace, text string, limit int, exclude ...string) 
 func (s *Store) RecallClaim(ns Namespace, c Claim, limit int) ([]Match, error) {
 	exclude := append(append([]string(nil), c.Supersedes...), c.Challenges...)
 	return s.Recall(ns, c.Text, limit, exclude...)
+}
+
+// Refile moves the live and pending claims ids from one namespace to another,
+// for claims the owner filed in the wrong place. It returns each old id with
+// its new id. In to a claim keeps everything but its id, which is the hash in
+// to; a confirmed claim stays confirmed, a proposal stays pending. Links
+// between the moved claims point to the new ids; a claim that links to one
+// outside ids is refused, and the error names the missing ids. In from the
+// claims leave the live set and the proposals, and Lookup answers Refiled with
+// "<namespace>#<id>". Unlike Cite, no copy stays behind.
+//
+// Every claim is written to to first, then from learns of each. A crash
+// between the two is mended by calling Refile again: a claim already in to is
+// not written twice, and from gets the records it lacks. Only a user refiles.
+func (s *Store) Refile(from, to Namespace, ids []string, user string) (map[string]string, error) {
+	if s.readOnly {
+		return nil, ErrReadOnly
+	}
+	if strings.TrimSpace(user) == "" {
+		return nil, invalid("only a user refiles")
+	}
+	if from == to {
+		return nil, invalid("refile from %s to itself", from)
+	}
+	if err := to.valid(); err != nil {
+		return nil, err
+	}
+	src, err := s.log(from, false)
+	if err != nil {
+		return nil, err
+	}
+	set := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		set[id] = true
+	}
+	var claims []Claim
+	var nLive int
+	var done map[string]string
+	unknown := slices.Sorted(maps.Keys(set))
+	if src != nil {
+		claims, nLive, done, unknown = src.held(set)
+	}
+	if len(unknown) > 0 {
+		slices.Sort(unknown)
+		return nil, invalid("%s holds no live or pending claim %s", from, strings.Join(unknown, ", "))
+	}
+	result := make(map[string]string, len(set))
+	for id, dest := range done {
+		name, newID, _ := strings.Cut(dest, "#")
+		if name != to.String() {
+			return nil, invalid("claim %s was refiled to %s", id, name)
+		}
+		result[id] = newID
+	}
+	if missing := linksOutside(claims, set); len(missing) > 0 {
+		return nil, invalid("claims link to %s, which are not in the set: refile the whole chain", strings.Join(missing, ", "))
+	}
+
+	for i, c := range claims {
+		old := c.ID
+		c.ID, c.Namespace = "", Namespace{}
+		c.Supersedes = renamed(c.Supersedes, result)
+		c.Challenges = renamed(c.Challenges, result)
+		if c.Retracted != "" {
+			c.Retracted = result[c.Retracted]
+		}
+		got, err := s.Append(to, c)
+		if err != nil {
+			return nil, fmt.Errorf("claim: refile %s to %s: %w", old, to, err)
+		}
+		// A proposer's claim is written as a proposal; a crash may leave it so.
+		if _, st, _, _ := s.Lookup(to, got.ID); i < nLive && st.Pending {
+			if err := s.Confirm(to, got.ID, user); err != nil {
+				return nil, fmt.Errorf("claim: refile %s to %s: %w", old, to, err)
+			}
+		}
+		result[old] = got.ID
+	}
+	for _, c := range claims {
+		if err := src.Refile(c.ID, to.String()+"#"+result[c.ID], user); err != nil {
+			return nil, fmt.Errorf("claim: refile %s from %s: %w", c.ID, from, err)
+		}
+	}
+	return result, nil
+}
+
+// linksOutside lists the ids that claims link to and set does not hold.
+func linksOutside(claims []Claim, set map[string]bool) []string {
+	missing := map[string]bool{}
+	for _, c := range claims {
+		for _, id := range slices.Concat(c.Supersedes, c.Challenges, []string{c.Retracted}) {
+			if id != "" && !set[id] {
+				missing[id] = true
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(missing))
+}
+
+// renamed returns ids with each id replaced by its new id.
+func renamed(ids []string, newID map[string]string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = newID[id]
+	}
+	return out
 }

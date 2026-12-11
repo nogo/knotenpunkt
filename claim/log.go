@@ -16,6 +16,7 @@ import (
 const (
 	typeClaim    = "claim"
 	typeDecision = "decision"
+	typeRefile   = "refile"
 )
 
 // status is where an id stands in the fold. Only live and pending claims keep
@@ -29,6 +30,7 @@ const (
 	superseded        // a confirmed claim superseded it
 	retracted         // a confirmed retraction took it back
 	retraction        // a confirmed retraction; never live itself
+	refiled           // the owner moved it to another namespace
 )
 
 // history names a status that is no longer live or pending, for HistoryError.
@@ -40,6 +42,8 @@ func (s status) history() History {
 		return Superseded
 	case retracted:
 		return Retracted
+	case refiled:
+		return Refiled
 	}
 	return Retraction
 }
@@ -108,6 +112,7 @@ type entry struct {
 	Claim
 	ClaimID string  `json:"claim_id"`
 	Outcome outcome `json:"outcome"`
+	To      string  `json:"to"`
 }
 
 // replay folds the file into the working tree. A body leaves memory as soon
@@ -173,6 +178,12 @@ func (l *nsLog) replay() error {
 			}
 			if l.status[h.c.ID] == live {
 				keep(h.c)
+			}
+		case typeRefile:
+			if _, ok := tree[e.ClaimID]; ok {
+				delete(tree, e.ClaimID)
+				l.status[e.ClaimID] = refiled
+				l.by[e.ClaimID] = e.To
 			}
 		default:
 			return fmt.Errorf("line %d: unknown type %q", n, e.Type)
@@ -443,5 +454,73 @@ func (l *nsLog) write(kind string, v any) error {
 	if err := l.f.Sync(); err != nil {
 		return fmt.Errorf("claim: sync log: %w", err)
 	}
+	return nil
+}
+
+// refileRecord is the log entry that says a claim went to another namespace.
+// To is "<namespace>#<id>". Store.Refile writes it, after the claim is in To.
+type refileRecord struct {
+	ClaimID    string    `json:"claim_id"`
+	To         string    `json:"to"`
+	Author     Author    `json:"author"`
+	RecordedAt time.Time `json:"recorded_at"`
+}
+
+// held sorts ids by what the log knows of them: the live claims, then the
+// pending ones, each in the order they got there (nLive says how many are
+// live); the ids already refiled, with where they went; and the ids it never
+// held as live or pending.
+func (l *nsLog) held(ids map[string]bool) (claims []Claim, nLive int, refiledTo map[string]string, unknown []string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.snap.Load()
+	for _, c := range s.live {
+		if ids[c.ID] {
+			claims = append(claims, c)
+		}
+	}
+	nLive = len(claims)
+	for _, c := range s.proposals {
+		if ids[c.ID] {
+			claims = append(claims, c)
+		}
+	}
+	refiledTo = map[string]string{}
+	for id := range ids {
+		switch l.status[id] {
+		case live, pending:
+		case refiled:
+			refiledTo[id] = l.by[id]
+		default:
+			unknown = append(unknown, id)
+		}
+	}
+	return claims, nLive, refiledTo, unknown
+}
+
+// Refile records that the live or pending claim id went to dest, which is
+// "<namespace>#<id>". It leaves the live set and the proposals; Lookup still
+// finds it. Refiling an id again to the same dest writes nothing.
+func (l *nsLog) Refile(id, dest, user string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	st := l.status[id]
+	if st == refiled && l.by[id] == dest {
+		return nil
+	}
+	if st != live && st != pending {
+		return invalid("claim %q is not live or pending", id)
+	}
+	if l.readOnly {
+		return ErrReadOnly
+	}
+	r := refileRecord{ClaimID: id, To: dest, Author: Author{Kind: User, ID: user}, RecordedAt: l.now()}
+	if err := l.write(typeRefile, r); err != nil {
+		return err
+	}
+	old := l.snap.Load()
+	l.snap.Store(&snapshot{live: without(old.live, id), proposals: without(old.proposals, id)})
+	l.status[id] = refiled
+	l.by[id] = dest
 	return nil
 }

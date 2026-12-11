@@ -28,7 +28,8 @@ var ErrHistory = errors.New("claim: already in the log as history")
 var ErrReadOnly = errors.New("claim: store is read-only")
 
 // Standing is where a claim stands in the fold: live, pending, or what became
-// of it. By names the claim that superseded or retracted it.
+// of it. By names the claim that superseded or retracted it. For a refiled
+// claim By is where it went.
 type Standing struct {
 	Live    bool
 	Pending bool
@@ -44,6 +45,7 @@ const (
 	Superseded History = "superseded" // a confirmed claim replaced it
 	Retracted  History = "retracted"  // a confirmed retraction took it back
 	Retraction History = "retraction" // it is a confirmed retraction, never live itself
+	Refiled    History = "refiled"    // the owner moved it to another namespace; By is "<namespace>#<id>"
 )
 
 // HistoryError says that Append met a claim it already holds as history.
