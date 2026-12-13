@@ -2,6 +2,7 @@
 // list of options and reads the answer's probabilities from one token's
 // log-probabilities. It writes nothing and keeps no state. Reach for it when a
 // judgement over text has a closed set of answers; escalate when it is Unsure.
+// Evidence selects supporting live claims when word matching misses the question.
 package decide
 
 import (
@@ -73,24 +74,11 @@ func (c *Client) Decide(ctx context.Context, r Request) (Result, error) {
 	if err != nil {
 		return Result{}, fmt.Errorf("decide: encode request: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.BaseURL, "/")+"/v1/chat/completions", bytes.NewReader(body))
+	resp, err := c.post(ctx, body)
 	if err != nil {
-		return Result{}, fmt.Errorf("decide: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	httpc := c.HTTP
-	if httpc == nil {
-		httpc = http.DefaultClient
-	}
-	resp, err := httpc.Do(req)
-	if err != nil {
-		return Result{}, fmt.Errorf("decide: %w", err)
+		return Result{}, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
-		return Result{}, fmt.Errorf("decide: server answered %s: %s", resp.Status, bytes.TrimSpace(msg))
-	}
 	var out struct {
 		Choices []struct {
 			Logprobs struct {
@@ -168,4 +156,28 @@ func read(r Request, top []token) Result {
 	}
 	res.Unsure = res.Mass == 0 || best < r.Threshold
 	return res
+}
+
+// post sends one chat request. The caller closes a successful response.
+func (c *Client) post(ctx context.Context, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.BaseURL, "/")+"/v1/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("decide: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	httpc := c.HTTP
+	if httpc == nil {
+		httpc = http.DefaultClient
+	}
+	resp, err := httpc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("decide: %w", err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
+		return nil, fmt.Errorf("decide: server answered %s: %s", resp.Status, bytes.TrimSpace(msg))
+	}
+	return resp, nil
 }
