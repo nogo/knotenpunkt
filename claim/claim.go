@@ -120,20 +120,21 @@ type Source struct {
 // and never writes it. ID is the hash of the claim's content (contentID): leave
 // it empty, or it must match. RecordedAt is always set by the store.
 type Claim struct {
-	ID         string    `json:"id"`
-	Namespace  Namespace `json:"-"`
-	Text       string    `json:"text"`
-	Trust      Trust     `json:"trust"`
-	AsOf       string    `json:"asof"`
-	Source     *Source   `json:"source,omitempty"`
-	Party      string    `json:"party,omitempty"`
-	Quote      string    `json:"quote,omitempty"`
-	Attributed bool      `json:"attributed,omitempty"`
-	Supersedes []string  `json:"supersedes,omitempty"`
-	Challenges []string  `json:"challenges,omitempty"`
-	Retracted  string    `json:"retracted,omitempty"`
-	Author     Author    `json:"author"`
-	RecordedAt time.Time `json:"recorded_at"`
+	RefiledFrom string    `json:"refiled_from,omitempty"` // previous id, set only by Refile
+	ID          string    `json:"id"`
+	Namespace   Namespace `json:"-"`
+	Text        string    `json:"text"`
+	Trust       Trust     `json:"trust"`
+	AsOf        string    `json:"asof"`
+	Source      *Source   `json:"source,omitempty"`
+	Party       string    `json:"party,omitempty"`
+	Quote       string    `json:"quote,omitempty"`
+	Attributed  bool      `json:"attributed,omitempty"`
+	Supersedes  []string  `json:"supersedes,omitempty"`
+	Challenges  []string  `json:"challenges,omitempty"`
+	Retracted   string    `json:"retracted,omitempty"`
+	Author      Author    `json:"author"`
+	RecordedAt  time.Time `json:"recorded_at"`
 }
 
 // outcome is what a decision does to a proposal.
@@ -159,20 +160,21 @@ type decision struct {
 // different claims. An empty list hashes like a missing one.
 func contentID(ns Namespace, c Claim) string {
 	b, err := json.Marshal(struct {
-		Namespace  string   `json:"namespace"`
-		Text       string   `json:"text"`
-		Trust      Trust    `json:"trust"`
-		AsOf       string   `json:"asof"`
-		Source     *Source  `json:"source"`
-		Party      string   `json:"party"`
-		Quote      string   `json:"quote"`
-		Attributed bool     `json:"attributed"`
-		Supersedes []string `json:"supersedes"`
-		Challenges []string `json:"challenges"`
-		Retracted  string   `json:"retracted"`
-		Author     Author   `json:"author"`
+		Namespace   string   `json:"namespace"`
+		Text        string   `json:"text"`
+		Trust       Trust    `json:"trust"`
+		AsOf        string   `json:"asof"`
+		Source      *Source  `json:"source"`
+		Party       string   `json:"party"`
+		Quote       string   `json:"quote"`
+		Attributed  bool     `json:"attributed"`
+		Supersedes  []string `json:"supersedes"`
+		Challenges  []string `json:"challenges"`
+		Retracted   string   `json:"retracted"`
+		Author      Author   `json:"author"`
+		RefiledFrom string   `json:"refiled_from,omitempty"`
 	}{ns.String(), c.Text, c.Trust, c.AsOf, c.Source, c.Party, c.Quote, c.Attributed,
-		nilIfEmpty(c.Supersedes), nilIfEmpty(c.Challenges), c.Retracted, c.Author})
+		nilIfEmpty(c.Supersedes), nilIfEmpty(c.Challenges), c.Retracted, c.Author, c.RefiledFrom})
 	if err != nil {
 		panic(err) // impossible: strings, bools and string slices always encode
 	}

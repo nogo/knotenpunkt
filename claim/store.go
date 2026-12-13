@@ -3,7 +3,6 @@ package claim
 import (
 	"fmt"
 	"iter"
-	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -137,24 +136,99 @@ func (s *Store) log(ns Namespace, create bool) (*nsLog, error) {
 	}
 	s.opening.Lock()
 	defer s.opening.Unlock()
-	if l, ok := s.logs.Load(ns); ok {
+	batch := opening{s: s, readOnly: s.readOnly}
+	defer batch.close()
+	l, err := batch.load(ns, create)
+	if err != nil {
+		return nil, err
+	}
+	if err := batch.publish(nil, nil); err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+// opening keeps new logs private until validation and recovery succeed.
+// Store.opening guards the batch and reserves absent namespaces.
+type opening struct {
+	s        *Store
+	readOnly bool
+	fresh    map[Namespace]*nsLog
+	queue    []*nsLog
+}
+
+// close discards unpublished logs on a refusal or a dry run.
+func (b *opening) close() {
+	for _, l := range b.queue {
+		l.Close()
+	}
+}
+
+// load folds an existing log without repairing it. Only a validated write
+// or recovery may request creation.
+func (b *opening) load(ns Namespace, create bool) (*nsLog, error) {
+	if l := b.fresh[ns]; l != nil {
+		return l, nil
+	}
+	if l, ok := b.s.logs.Load(ns); ok {
 		return l.(*nsLog), nil
 	}
-	path := s.path(ns)
-	if _, err := os.Stat(path); os.IsNotExist(err) && (!create || s.readOnly) {
+	path := b.s.path(ns)
+	if _, err := os.Stat(path); os.IsNotExist(err) && (!create || b.readOnly) {
 		return nil, nil
 	}
-	if !s.readOnly {
+	if create && !b.readOnly {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return nil, fmt.Errorf("claim: open %s: %w", ns, err)
 		}
 	}
-	l, err := openNSLog(path, ns, s.readOnly)
+	l, err := openNSLog(path, ns, b.readOnly)
 	if err != nil {
 		return nil, err
 	}
-	s.logs.Store(ns, l)
+	if b.fresh == nil {
+		b.fresh = map[Namespace]*nsLog{}
+	}
+	b.fresh[ns] = l
+	b.queue = append(b.queue, l)
 	return l, nil
+}
+
+// publish follows transfers once per namespace, even on a round trip.
+// A refile caller already holds the locks of src and dst.
+func (b *opening) publish(src, dst *nsLog) error {
+	for i := 0; i < len(b.queue); i++ {
+		l := b.queue[i]
+		if err := l.repairTail(); err != nil {
+			return err
+		}
+		for _, m := range l.moves {
+			to, err := ParseNamespace(m.To)
+			if err != nil {
+				return err
+			}
+			target, err := b.load(to, true)
+			if err != nil {
+				return err
+			}
+			if target != src && target != dst {
+				target.mu.Lock()
+			}
+			err = l.finish(target, m)
+			if target != src && target != dst {
+				target.mu.Unlock()
+			}
+			if err != nil {
+				return err
+			}
+		}
+		l.moves = nil
+	}
+	for _, l := range b.queue {
+		b.s.logs.Store(l.ns, l)
+	}
+	b.queue = nil
+	return nil
 }
 
 // Append checks c and writes it to ns. Supersedes, Retracted and Challenges
@@ -165,13 +239,15 @@ func (s *Store) log(ns Namespace, create bool) (*nsLog, error) {
 // a *HistoryError (ErrHistory) once it is history. To state a fact again after a retraction,
 // give it a new AsOf. It returns the claim as recorded.
 func (s *Store) Append(ns Namespace, c Claim) (Claim, error) {
+	if c.RefiledFrom != "" {
+		return Claim{}, invalid("only Refile sets refiled_from")
+	}
 	if c.Namespace != (Namespace{}) && c.Namespace != ns {
 		return Claim{}, invalid("claim is from %s, not %s", c.Namespace, ns)
 	}
 	var check func() error
 	if c.Source != nil && c.Source.System == CiteSystem {
-		ref := c.Source.Ref
-		check = func() error { return s.checkCite(ref) }
+		check = s.citeCheck(c.Source.Ref)
 	}
 	if s.readOnly {
 		return Claim{}, ErrReadOnly
@@ -192,13 +268,15 @@ func (s *Store) Append(ns Namespace, c Claim) (Claim, error) {
 // return it as a retry. It writes nothing and creates nothing. Reach for it to
 // tell a proposer what is wrong before anything is recorded.
 func (s *Store) Check(ns Namespace, c Claim) error {
+	if c.RefiledFrom != "" {
+		return invalid("only Refile sets refiled_from")
+	}
 	if c.Namespace != (Namespace{}) && c.Namespace != ns {
 		return invalid("claim is from %s, not %s", c.Namespace, ns)
 	}
 	var check func() error
 	if c.Source != nil && c.Source.System == CiteSystem {
-		ref := c.Source.Ref
-		check = func() error { return s.checkCite(ref) }
+		check = s.citeCheck(c.Source.Ref)
 	}
 	l, err := s.log(ns, false)
 	if err != nil {
@@ -233,23 +311,26 @@ func (s *Store) Lookup(ns Namespace, id string) (Claim, Standing, bool, error) {
 	return c, st, ok, nil
 }
 
-func (s *Store) checkCite(ref string) error {
+// citeCheck opens the cited namespace before taking a write lock.
+func (s *Store) citeCheck(ref string) func() error {
 	name, id, ok := strings.Cut(ref, "#")
-	if !ok || id == "" {
-		return invalid("cite %q is not <namespace>#<id>", ref)
-	}
 	ns, err := ParseNamespace(name)
-	if err != nil {
-		return err
+	var l *nsLog
+	if err == nil {
+		l, err = s.log(ns, false)
 	}
-	l, err := s.log(ns, false)
-	if err != nil {
-		return err
+	return func() error {
+		if !ok || id == "" {
+			return invalid("cite %q is not <namespace>#<id>", ref)
+		}
+		if err != nil {
+			return err
+		}
+		if l == nil || !slices.ContainsFunc(l.Live(), func(c Claim) bool { return c.ID == id }) {
+			return invalid("cite %q names no live claim", ref)
+		}
+		return nil
 	}
-	if l == nil || !slices.ContainsFunc(l.Live(), func(c Claim) bool { return c.ID == id }) {
-		return invalid("cite %q names no live claim", ref)
-	}
-	return nil
 }
 
 // Confirm makes the proposal id in ns live. user names the person who
@@ -345,113 +426,4 @@ func (s *Store) Recall(ns Namespace, text string, limit int, exclude ...string) 
 func (s *Store) RecallClaim(ns Namespace, c Claim, limit int) ([]Match, error) {
 	exclude := append(append([]string(nil), c.Supersedes...), c.Challenges...)
 	return s.Recall(ns, c.Text, limit, exclude...)
-}
-
-// Refile moves the live and pending claims ids from one namespace to another,
-// for claims the owner filed in the wrong place. It returns each old id with
-// its new id. In to a claim keeps everything but its id, which is the hash in
-// to; a confirmed claim stays confirmed, a proposal stays pending. Links
-// between the moved claims point to the new ids; a claim that links to one
-// outside ids is refused, and the error names the missing ids. In from the
-// claims leave the live set and the proposals, and Lookup answers Refiled with
-// "<namespace>#<id>". Unlike Cite, no copy stays behind.
-//
-// Every claim is written to to first, then from learns of each. A crash
-// between the two is mended by calling Refile again: a claim already in to is
-// not written twice, and from gets the records it lacks. Only a user refiles.
-func (s *Store) Refile(from, to Namespace, ids []string, user string) (map[string]string, error) {
-	if s.readOnly {
-		return nil, ErrReadOnly
-	}
-	if strings.TrimSpace(user) == "" {
-		return nil, invalid("only a user refiles")
-	}
-	if from == to {
-		return nil, invalid("refile from %s to itself", from)
-	}
-	if err := to.valid(); err != nil {
-		return nil, err
-	}
-	src, err := s.log(from, false)
-	if err != nil {
-		return nil, err
-	}
-	set := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		set[id] = true
-	}
-	var claims []Claim
-	var nLive int
-	var done map[string]string
-	unknown := slices.Sorted(maps.Keys(set))
-	if src != nil {
-		claims, nLive, done, unknown = src.held(set)
-	}
-	if len(unknown) > 0 {
-		slices.Sort(unknown)
-		return nil, invalid("%s holds no live or pending claim %s", from, strings.Join(unknown, ", "))
-	}
-	result := make(map[string]string, len(set))
-	for id, dest := range done {
-		name, newID, _ := strings.Cut(dest, "#")
-		if name != to.String() {
-			return nil, invalid("claim %s was refiled to %s", id, name)
-		}
-		result[id] = newID
-	}
-	if missing := linksOutside(claims, set); len(missing) > 0 {
-		return nil, invalid("claims link to %s, which are not in the set: refile the whole chain", strings.Join(missing, ", "))
-	}
-
-	for i, c := range claims {
-		old := c.ID
-		c.ID, c.Namespace = "", Namespace{}
-		c.Supersedes = renamed(c.Supersedes, result)
-		c.Challenges = renamed(c.Challenges, result)
-		if c.Retracted != "" {
-			c.Retracted = result[c.Retracted]
-		}
-		got, err := s.Append(to, c)
-		if err != nil {
-			return nil, fmt.Errorf("claim: refile %s to %s: %w", old, to, err)
-		}
-		// A proposer's claim is written as a proposal; a crash may leave it so.
-		if _, st, _, _ := s.Lookup(to, got.ID); i < nLive && st.Pending {
-			if err := s.Confirm(to, got.ID, user); err != nil {
-				return nil, fmt.Errorf("claim: refile %s to %s: %w", old, to, err)
-			}
-		}
-		result[old] = got.ID
-	}
-	for _, c := range claims {
-		if err := src.Refile(c.ID, to.String()+"#"+result[c.ID], user); err != nil {
-			return nil, fmt.Errorf("claim: refile %s from %s: %w", c.ID, from, err)
-		}
-	}
-	return result, nil
-}
-
-// linksOutside lists the ids that claims link to and set does not hold.
-func linksOutside(claims []Claim, set map[string]bool) []string {
-	missing := map[string]bool{}
-	for _, c := range claims {
-		for _, id := range slices.Concat(c.Supersedes, c.Challenges, []string{c.Retracted}) {
-			if id != "" && !set[id] {
-				missing[id] = true
-			}
-		}
-	}
-	return slices.Sorted(maps.Keys(missing))
-}
-
-// renamed returns ids with each id replaced by its new id.
-func renamed(ids []string, newID map[string]string) []string {
-	if len(ids) == 0 {
-		return nil
-	}
-	out := make([]string, len(ids))
-	for i, id := range ids {
-		out[i] = newID[id]
-	}
-	return out
 }

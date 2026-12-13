@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"sync"
@@ -17,6 +18,8 @@ const (
 	typeClaim    = "claim"
 	typeDecision = "decision"
 	typeRefile   = "refile"
+	typeImport   = "import"
+	maxLine      = 1 << 24
 )
 
 // status is where an id stands in the fold. Only live and pending claims keep
@@ -63,7 +66,9 @@ type nsLog struct {
 	status map[string]status // every id in the log
 	by     map[string]string // superseded or retracted id -> the claim that did it
 
-	snap atomic.Pointer[snapshot] // what readers see; replaced, never changed
+	unfinished int64                    // bytes to discard after validation on a writable open
+	moves      []transfer               // outgoing transfers awaiting a recovery check at open
+	snap       atomic.Pointer[snapshot] // what readers see; replaced, never changed
 }
 
 // snapshot is the working tree of a namespace: the live claims and the
@@ -105,34 +110,24 @@ func openNSLog(path string, ns Namespace, readOnly bool) (*nsLog, error) {
 // Close closes the file.
 func (l *nsLog) Close() error { return l.f.Close() }
 
-// entry is one line of the log. A line holds a claim or a decision; decoding
-// both shapes into one struct reads each line once.
+// entry decodes ordinary lines and both halves of a transfer.
 type entry struct {
 	Type string `json:"type"`
 	Claim
-	ClaimID string  `json:"claim_id"`
-	Outcome outcome `json:"outcome"`
-	To      string  `json:"to"`
+	ClaimID string            `json:"claim_id"`
+	Outcome outcome           `json:"outcome"`
+	To      string            `json:"to"`
+	IDs     map[string]string `json:"ids"`
+	Events  []event           `json:"events"`
 }
 
-// replay folds the file into the working tree. A body leaves memory as soon
-// as its claim is rejected or taken out, so even opening never holds the
-// whole history at once. A last line without its newline is unfinished: a
-// write was cut off, or a writer is still writing it. Replay skips it; a
-// writable log then cuts it off, so the next line starts clean.
-func (l *nsLog) replay() error {
-	type held struct {
-		c    Claim
-		rank int // when the claim became live or pending
-	}
-	tree := map[string]held{}
-	rank := 0
-	keep := func(c Claim) {
-		rank++
-		tree[c.ID] = held{c, rank}
-	}
-	sc := bufio.NewScanner(l.f)
-	sc.Buffer(nil, 1<<24)
+// decodeEntry reads all fields for replay.
+func decodeEntry(line []byte, e *entry) error { return json.Unmarshal(line, e) }
+
+// scan reads complete lines without changing the append offset.
+func (l *nsLog) scan(opening bool, decode func([]byte, *entry) error, visit func(entry) error) error {
+	sc := bufio.NewScanner(io.NewSectionReader(l.f, 0, 1<<63-1))
+	sc.Buffer(nil, maxLine)
 	unfinished := 0 // bytes after the last newline
 	sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
 		if atEOF && len(data) > 0 && bytes.IndexByte(data, '\n') < 0 {
@@ -146,16 +141,73 @@ func (l *nsLog) replay() error {
 			continue
 		}
 		var e entry
-		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
+		if err := decode(sc.Bytes(), &e); err != nil {
 			return fmt.Errorf("line %d: %w", n, err)
 		}
+
+		switch e.Type {
+		case typeImport:
+			for _, ev := range e.Events {
+				if (ev.Claim == nil) == (ev.Decision == nil) {
+					return fmt.Errorf("line %d: invalid import event", n)
+				}
+				if err := visit(ev.entry()); err != nil {
+					return err
+				}
+			}
+		case typeClaim, typeDecision, typeRefile:
+			if err := visit(e); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("line %d: unknown type %q", n, e.Type)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	if opening {
+		l.unfinished = int64(unfinished)
+	}
+
+	return nil
+}
+
+// replay folds complete lines and records any tail for later repair.
+func (l *nsLog) replay() error {
+	s, err := l.fold(func(apply func(entry)) error {
+		return l.scan(!l.readOnly, decodeEntry, func(e entry) error {
+			apply(e)
+			return nil
+		})
+	})
+	if err == nil {
+		l.snap.Store(&s)
+	}
+	return err
+}
+
+// fold builds a snapshot from a log or an independent chain in log order.
+func (l *nsLog) fold(read func(func(entry)) error) (snapshot, error) {
+	type held struct {
+		c    Claim
+		rank int // when the claim became live or pending
+	}
+	tree := map[string]held{}
+	rank := 0
+	keep := func(c Claim) {
+		rank++
+		tree[c.ID] = held{c, rank}
+	}
+
+	err := read(func(e entry) {
 		switch e.Type {
 		case typeClaim:
 			c := e.Claim
 			if c.Author.Kind != User {
 				l.status[c.ID] = pending
 				keep(c)
-				continue
+				return
 			}
 			for _, id := range l.settle(c) {
 				delete(tree, id)
@@ -166,12 +218,12 @@ func (l *nsLog) replay() error {
 		case typeDecision:
 			h, ok := tree[e.ClaimID]
 			if !ok || l.status[e.ClaimID] != pending {
-				continue
+				return
 			}
 			delete(tree, e.ClaimID)
 			if e.Outcome != confirmOutcome {
 				l.status[e.ClaimID] = rejected
-				continue
+				return
 			}
 			for _, id := range l.settle(h.c) {
 				delete(tree, id)
@@ -179,23 +231,20 @@ func (l *nsLog) replay() error {
 			if l.status[h.c.ID] == live {
 				keep(h.c)
 			}
+
 		case typeRefile:
-			if _, ok := tree[e.ClaimID]; ok {
-				delete(tree, e.ClaimID)
-				l.status[e.ClaimID] = refiled
-				l.by[e.ClaimID] = e.To
+			m := transfer{To: e.To, IDs: e.IDs}
+			for id := range m.IDs {
+				delete(tree, id)
 			}
-		default:
-			return fmt.Errorf("line %d: unknown type %q", n, e.Type)
+			l.markMoved(m)
+			if !l.readOnly {
+				l.moves = append(l.moves, m)
+			}
 		}
-	}
-	if err := sc.Err(); err != nil {
-		return err
-	}
-	if unfinished > 0 && !l.readOnly {
-		if err := l.cutOff(int64(unfinished)); err != nil {
-			return err
-		}
+	})
+	if err != nil {
+		return snapshot{}, err
 	}
 	ids := make([]string, 0, len(tree))
 	nLive := 0
@@ -214,12 +263,16 @@ func (l *nsLog) replay() error {
 			s.proposals = append(s.proposals, tree[id].c)
 		}
 	}
-	l.snap.Store(&s)
-	return nil
+	return s, nil
 }
 
-// cutOff drops the last n bytes of the file: an unfinished line.
-func (l *nsLog) cutOff(n int64) error {
+// repairTail drops an incomplete line before publishing or writing the log.
+func (l *nsLog) repairTail() error {
+	n := l.unfinished
+	if n == 0 {
+		return nil
+	}
+	l.unfinished = 0
 	info, err := l.f.Stat()
 	if err != nil {
 		return err
@@ -448,79 +501,16 @@ func (l *nsLog) write(kind string, v any) error {
 	}
 	line := append([]byte(`{"type":"`+kind+`",`), body[1:]...)
 	line = append(line, '\n')
+	return l.writeLine(kind, line)
+}
+
+// writeLine persists a prepared line before publishing its fold.
+func (l *nsLog) writeLine(kind string, line []byte) error {
 	if _, err := l.f.Write(line); err != nil {
 		return fmt.Errorf("claim: append %s: %w", kind, err)
 	}
 	if err := l.f.Sync(); err != nil {
 		return fmt.Errorf("claim: sync log: %w", err)
 	}
-	return nil
-}
-
-// refileRecord is the log entry that says a claim went to another namespace.
-// To is "<namespace>#<id>". Store.Refile writes it, after the claim is in To.
-type refileRecord struct {
-	ClaimID    string    `json:"claim_id"`
-	To         string    `json:"to"`
-	Author     Author    `json:"author"`
-	RecordedAt time.Time `json:"recorded_at"`
-}
-
-// held sorts ids by what the log knows of them: the live claims, then the
-// pending ones, each in the order they got there (nLive says how many are
-// live); the ids already refiled, with where they went; and the ids it never
-// held as live or pending.
-func (l *nsLog) held(ids map[string]bool) (claims []Claim, nLive int, refiledTo map[string]string, unknown []string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	s := l.snap.Load()
-	for _, c := range s.live {
-		if ids[c.ID] {
-			claims = append(claims, c)
-		}
-	}
-	nLive = len(claims)
-	for _, c := range s.proposals {
-		if ids[c.ID] {
-			claims = append(claims, c)
-		}
-	}
-	refiledTo = map[string]string{}
-	for id := range ids {
-		switch l.status[id] {
-		case live, pending:
-		case refiled:
-			refiledTo[id] = l.by[id]
-		default:
-			unknown = append(unknown, id)
-		}
-	}
-	return claims, nLive, refiledTo, unknown
-}
-
-// Refile records that the live or pending claim id went to dest, which is
-// "<namespace>#<id>". It leaves the live set and the proposals; Lookup still
-// finds it. Refiling an id again to the same dest writes nothing.
-func (l *nsLog) Refile(id, dest, user string) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	st := l.status[id]
-	if st == refiled && l.by[id] == dest {
-		return nil
-	}
-	if st != live && st != pending {
-		return invalid("claim %q is not live or pending", id)
-	}
-	if l.readOnly {
-		return ErrReadOnly
-	}
-	r := refileRecord{ClaimID: id, To: dest, Author: Author{Kind: User, ID: user}, RecordedAt: l.now()}
-	if err := l.write(typeRefile, r); err != nil {
-		return err
-	}
-	old := l.snap.Load()
-	l.snap.Store(&snapshot{live: without(old.live, id), proposals: without(old.proposals, id)})
-	l.status[id] = refiled
-	l.by[id] = dest
 	return nil
 }

@@ -1,9 +1,15 @@
 package claim
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -34,10 +40,10 @@ func TestRefileMovesClaimsAndKeepsWhatTheySay(t *testing.T) {
 			t.Fatalf("%s not in acme/migration: %v", old.Text, err)
 		}
 		if want := IDOf(acmeMig, Claim{Text: old.Text, Trust: old.Trust, AsOf: old.AsOf, Source: old.Source,
-			Quote: old.Quote, Author: old.Author}); id != want || c.ID != want {
+			Quote: old.Quote, Author: old.Author, RefiledFrom: old.ID}); id != want || c.ID != want {
 			t.Errorf("id %s, want the hash in acme/migration %s", id, want)
 		}
-		if c.Text != old.Text || c.Trust != old.Trust || c.AsOf != old.AsOf || *c.Source != *old.Source ||
+		if c.RefiledFrom != old.ID || c.RecordedAt != old.RecordedAt || c.Text != old.Text || c.Trust != old.Trust || c.AsOf != old.AsOf || *c.Source != *old.Source ||
 			c.Quote != old.Quote || c.Party != old.Party || c.Attributed != old.Attributed || c.Author != old.Author {
 			t.Errorf("claim changed: %+v from %+v", c, old)
 		}
@@ -86,6 +92,7 @@ func TestRefileRefusesASetThatLinksOutside(t *testing.T) {
 	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), base.ID) {
 		t.Fatalf("err %v, want ErrInvalid naming %s", err, base.ID)
 	}
+	other.RefiledFrom = other.ID
 	if _, _, ok, _ := s.Lookup(acmeMig, IDOf(acmeMig, other)); ok {
 		t.Error("a claim moved")
 	}
@@ -137,67 +144,6 @@ func TestRefiledClaimLeavesTheOriginButLookupSaysWhereItWent(t *testing.T) {
 	check(s2)
 }
 
-func TestRefileAfterACrashBetweenTheTwoLogsCompletes(t *testing.T) {
-	s, dir, user, confirmed, waiting := refileFixture(t)
-	ids := []string{user.ID, confirmed.ID, waiting.ID}
-	first, err := s.Refile(acme, acmeMig, ids, "jane")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.Close()
-	// The crash: the destination has everything, the origin lacks the records.
-	// A confirmed proposer's claim may also have been cut off before its confirm.
-	path := dir + "/acme/_org.jsonl"
-	var kept []string
-	for _, line := range strings.Split(readFile(t, path), "\n") {
-		if line != "" && !strings.Contains(line, `"type":"refile"`) {
-			kept = append(kept, line)
-		}
-	}
-	writeFile(t, path, strings.Join(kept, "\n")+"\n")
-	migPath := dir + "/acme/migration.jsonl"
-	mig := strings.Split(strings.TrimSpace(readFile(t, migPath)), "\n")
-	var lines []string
-	for _, line := range mig {
-		if !strings.Contains(line, `"type":"decision"`) {
-			lines = append(lines, line)
-		}
-	}
-	writeFile(t, migPath, strings.Join(lines, "\n")+"\n")
-
-	s2, err := OpenStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s2.Close()
-	again, err := s2.Refile(acme, acmeMig, ids, "jane")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range ids {
-		if again[id] != first[id] {
-			t.Errorf("new id of %s changed: %s then %s", id, first[id], again[id])
-		}
-	}
-	if n := strings.Count(readFile(t, migPath), `"type":"claim"`); n != 3 {
-		t.Errorf("%d claims written to acme/migration, want 3", n)
-	}
-	if got := liveIn(t, s2, acmeMig); len(got) != 2 {
-		t.Errorf("live in acme/migration: %v", got)
-	}
-	if got := liveIn(t, s2, acme); len(got) != 0 {
-		t.Errorf("live in acme: %v", got)
-	}
-	// A third run is a no-op.
-	before := readFile(t, path) + readFile(t, migPath)
-	if _, err := s2.Refile(acme, acmeMig, ids, "jane"); err != nil {
-		t.Fatal(err)
-	}
-	if after := readFile(t, path) + readFile(t, migPath); after != before {
-		t.Error("a repeated refile wrote to a log")
-	}
-}
-
 func TestRefileRefusesWhatOnlyAUserMayDo(t *testing.T) {
 	s, _, user, _, _ := refileFixture(t)
 	for name, tc := range map[string]struct {
@@ -217,5 +163,380 @@ func TestRefileRefusesWhatOnlyAUserMayDo(t *testing.T) {
 	}
 	if got := liveIn(t, s, acme); len(got) != 2 {
 		t.Errorf("a refusal changed acme: %v", got)
+	}
+}
+
+func TestRefileOriginalID(t *testing.T) {
+	if got := IDOf(acme, sourced("The warehouse API is REST over HTTPS", jane)); got != "8bb9646bb1cc9420f2ee39f1d7ccbf5b67b50df1f618217645c126d6183e0602" {
+		t.Fatal(got)
+	}
+}
+
+func TestRefileIncoming(t *testing.T) {
+	s, _ := openStore(t)
+	a := put(t, s, acme, sourced("The warehouse API is REST over HTTPS", jane))
+	b := sourced("The warehouse API also supports HTTP", bot)
+	b.Challenges = []string{a.ID}
+	b = put(t, s, acme, b)
+	if _, err := s.Refile(acme, acmeMig, []string{a.ID}, "jane"); err == nil || !strings.Contains(err.Error(), b.ID) {
+		t.Fatal(err)
+	}
+}
+
+func TestRefileRecovery(t *testing.T) {
+	for _, cut := range []string{"missing", "partial"} {
+		t.Run(cut, func(t *testing.T) {
+			s, dir, a, b, c := refileFixture(t)
+			ids := []string{a.ID, b.ID, c.ID}
+			src, dst := s.path(acme), s.path(acmeMig)
+			before := readFile(t, src)
+			plan, err := s.CheckRefile(acme, acmeMig, ids, "jane")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(dst); !os.IsNotExist(err) || readFile(t, src) != before {
+				t.Fatal("check wrote a log")
+			}
+			moved, err := s.Refile(acme, acmeMig, ids, "jane")
+			if err != nil || !maps.Equal(plan, moved) {
+				t.Fatal(moved, err)
+			}
+			s.Close()
+			out, in := readFile(t, src), readFile(t, dst)
+			if strings.Count(strings.TrimPrefix(out, before), "\n") != 1 || strings.Count(in, "\n") != 1 {
+				t.Fatal("expected one line per namespace")
+			}
+			if cut == "missing" {
+				if err := os.Remove(dst); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeFile(t, dst, in[:len(in)/2])
+			}
+			ro, err := OpenStoreReadOnly(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(liveIn(t, ro, acme)) != 0 || len(liveIn(t, ro, acmeMig)) != 0 {
+				t.Fatal("visible before recovery")
+			}
+			if _, err := ro.Refile(acme, acmeMig, ids, "jane"); !errors.Is(err, ErrReadOnly) {
+				t.Fatal(err)
+			}
+			ro.Close()
+			again, err := OpenStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer again.Close()
+			if got, err := again.CheckRefile(acme, acmeMig, ids, "jane"); err != nil || !maps.Equal(got, moved) {
+				t.Fatal(got, err)
+			}
+			if cut == "missing" {
+				if _, err := os.Stat(dst); !os.IsNotExist(err) {
+					t.Fatal("check created destination")
+				}
+			} else if readFile(t, dst) != in[:len(in)/2] {
+				t.Fatal("check repaired destination")
+			}
+			if len(liveIn(t, again, acme)) != 0 || readFile(t, dst) != in {
+				t.Fatal("source open failed to recover exact import")
+			}
+			if len(liveIn(t, again, acmeMig)) != 2 {
+				t.Fatal("lost live claims")
+			}
+			if _, st, _, err := again.Lookup(acmeMig, moved[c.ID]); err != nil || !st.Pending {
+				t.Fatal(st, err)
+			}
+			got, err := again.Refile(acme, acmeMig, ids, "jane")
+			if err != nil || !maps.Equal(got, moved) || readFile(t, src) != out || readFile(t, dst) != in {
+				t.Fatal("retry changed move", got, err)
+			}
+		})
+	}
+}
+
+func TestRefileHistory(t *testing.T) {
+	s, dir := openStore(t)
+	a := put(t, s, acme, sourced("First release on Monday", jane))
+	b := sourced("Second release on Tuesday", bot)
+	b.Challenges = []string{a.ID}
+	b = put(t, s, acme, b)
+	if err := s.Confirm(acme, b.ID, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	c := sourced("Third release on Friday", jane)
+	c.Supersedes = []string{a.ID}
+	c = put(t, s, acme, c)
+	d := sourced("Withdraw second release", jane)
+	d.Retracted = b.ID
+	d = put(t, s, acme, d)
+	e := sourced("Fourth release on Saturday", bot)
+	e.Challenges = []string{c.ID}
+	e = put(t, s, acme, e)
+	if err := s.Reject(acme, e.ID, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{c.ID}
+	before := readFile(t, s.path(acme))
+	if _, err := s.Refile(acme, acmeMig, []string{d.ID}, "jane"); err == nil || !strings.Contains(err.Error(), c.ID) || readFile(t, s.path(acme)) != before {
+		t.Fatal(err)
+	}
+	got, err := s.Refile(acme, acmeMig, ids, "jane")
+	if err != nil || len(got) != 5 {
+		t.Fatal(got, err)
+	}
+	var imported entry
+	if err := json.Unmarshal([]byte(readFile(t, s.path(acmeMig))), &imported); err != nil {
+		t.Fatal(err)
+	}
+	for i, line := range strings.Split(strings.TrimSpace(before), "\n") {
+		var original entry
+		if err := json.Unmarshal([]byte(line), &original); err != nil {
+			t.Fatal(err)
+		}
+		moved := imported.Events[i].entry()
+		if moved.Type != original.Type || moved.Author != original.Author || moved.RecordedAt != original.RecordedAt || moved.Outcome != original.Outcome || moved.ClaimID != got[original.ClaimID] {
+			t.Fatal("event changed", i)
+		}
+	}
+	s.Close()
+	again, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	for id, want := range map[string]Standing{
+		a.ID: {History: Superseded, By: got[c.ID]}, b.ID: {History: Retracted, By: got[d.ID]}, c.ID: {Live: true}, d.ID: {History: Retraction}, e.ID: {History: Rejected},
+	} {
+		if _, st, ok, err := again.Lookup(acme, id); err != nil || !ok || st.History != Refiled || st.By != acmeMig.String()+"#"+got[id] {
+			t.Fatal(id, st, err)
+		}
+		if _, st, ok, err := again.Lookup(acmeMig, got[id]); err != nil || !ok || st != want {
+			t.Fatal(id, st, err)
+		}
+	}
+	if retry, err := again.Refile(acme, acmeMig, ids, "jane"); err != nil || !maps.Equal(retry, got) {
+		t.Fatal(retry, err)
+	}
+	if next, err := again.Refile(acmeMig, acmeAPI, []string{got[c.ID]}, "jane"); err != nil || len(next) != 5 {
+		t.Fatal(next, err)
+	}
+}
+
+func TestRefileLegacyProposal(t *testing.T) {
+	s, _ := openStore(t)
+	c := sourced("Migration requires a freeze", bot)
+	c.Quote = ""
+	c.ID = IDOf(acme, c)
+	l, err := s.log(acme, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.write(typeClaim, c); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	other := sourced(c.Text, jane)
+	put(t, s, acmeMig, other)
+	ids, err := s.Refile(acme, acmeMig, []string{c.ID}, "jane")
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved, st, _, err := s.Lookup(acmeMig, ids[c.ID])
+	if err != nil || !st.Pending || moved.Quote != "" || moved.RefiledFrom != c.ID {
+		t.Fatal(moved, st, err)
+	}
+	if err := s.Check(acmeMig, moved); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	if _, err := s.Append(acmeMig, moved); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+}
+
+func TestRefileConcurrent(t *testing.T) {
+	for _, mode := range []string{"same", "different", "opposite"} {
+		t.Run(mode, func(t *testing.T) {
+			s, _ := openStore(t)
+			a := put(t, s, acmeMig, sourced("Migration starts Monday", jane))
+			b := put(t, s, acmeAPI, sourced("API starts Friday", jane))
+			from, to, id := acmeMig, acmeAPI, a.ID
+			if mode == "different" {
+				to = orderShop
+			}
+			if mode == "opposite" {
+				from, to, id = acmeAPI, acmeMig, b.ID
+			}
+			var wg sync.WaitGroup
+			var first, second error
+			start := make(chan struct{})
+			wg.Go(func() { <-start; _, first = s.Refile(acmeMig, acmeAPI, []string{a.ID}, "jane") })
+			wg.Go(func() { <-start; _, second = s.Refile(from, to, []string{id}, "jane") })
+			close(start)
+			wg.Wait()
+			if mode == "different" {
+				if (first == nil) == (second == nil) || !errors.Is(errors.Join(first, second), ErrInvalid) {
+					t.Fatal(first, second)
+				}
+			} else if first != nil || second != nil {
+				t.Fatal(first, second)
+			}
+			s.Close()
+			counts := map[string]int{}
+			for _, ns := range []Namespace{acmeMig, acmeAPI, orderShop} {
+				live, err := s.Live(ns)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for c := range live {
+					counts[c.Text]++
+				}
+			}
+			if counts[a.Text] != 1 || counts[b.Text] != 1 {
+				t.Fatal(counts)
+			}
+		})
+	}
+}
+
+func TestRefileSameContent(t *testing.T) {
+	s, _ := openStore(t)
+	c := sourced("The migration starts next week", bot)
+	old := put(t, s, acme, c)
+	existing := put(t, s, acmeMig, c)
+	if err := s.Confirm(acmeMig, existing.ID, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := s.Refile(acme, acmeMig, []string{old.ID}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, st, _, err := s.Lookup(acmeMig, ids[old.ID]); err != nil || !st.Pending || ids[old.ID] == existing.ID {
+		t.Fatal(st, err)
+	}
+	if _, st, _, err := s.Lookup(acmeMig, existing.ID); err != nil || !st.Live {
+		t.Fatal(st, err)
+	}
+}
+
+func TestRefileRefusalWritesNothing(t *testing.T) {
+	s, _, a, b, c := refileFixture(t)
+	if _, err := s.Refile(acme, acmeAPI, []string{a.ID}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	put(t, s, acmeMig, sourced("Existing customer claim", jane))
+	path, dst := s.path(acme), s.path(acmeMig)
+	before, other := readFile(t, path), readFile(t, dst)
+	for _, ids := range [][]string{{b.ID, c.ID, "unknown"}, {b.ID, c.ID, a.ID}} {
+		_, planErr := s.CheckRefile(acme, acmeMig, ids, "owner")
+		_, err := s.Refile(acme, acmeMig, ids, "owner")
+		if !errors.Is(err, ErrInvalid) || !errors.Is(planErr, ErrInvalid) || err.Error() != planErr.Error() {
+			t.Fatal(err, planErr)
+		}
+		if readFile(t, path) != before || readFile(t, dst) != other {
+			t.Fatal("refusal wrote a log")
+		}
+	}
+}
+
+func TestRefileLineLimit(t *testing.T) {
+	s, _ := openStore(t)
+	var ids []string
+	for _, prefix := range []string{"Monday", "Tuesday"} {
+		c := sourced(prefix+strings.Repeat("x", maxLine/4), jane)
+		ids = append(ids, put(t, s, acme, c).ID)
+	}
+	before, err := os.Stat(s.path(acme))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, move := range []func(Namespace, Namespace, []string, string) (map[string]string, error){s.CheckRefile, s.Refile} {
+		if _, err := move(acme, acmeMig, ids, "owner"); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "16 MiB") {
+			t.Fatal(err)
+		}
+		if after, err := os.Stat(s.path(acme)); err != nil || after.Size() != before.Size() {
+			t.Fatal("origin changed", err)
+		}
+		if _, err := os.Stat(s.path(acmeMig)); !os.IsNotExist(err) {
+			t.Fatal("destination created")
+		}
+	}
+}
+
+// TestRefileStreamsHistory bounds allocations below the size of the skipped text.
+func TestRefileStreamsHistory(t *testing.T) {
+	s, _ := openStore(t)
+	a := put(t, s, acme, sourced("Small selected claim", jane))
+	const size = 128 << 10
+	for i := range 32 {
+		c := sourced(fmt.Sprintf("Skipped %d ", i)+strings.Repeat("x", size), bot)
+		c = put(t, s, acme, c)
+		if err := s.Reject(acme, c.ID, "owner"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, err := s.Refile(acme, acmeMig, []string{a.ID}, "owner")
+	runtime.ReadMemStats(&after)
+	if err != nil || len(got) != 1 || got[a.ID] == "" {
+		t.Fatal(got, err)
+	}
+	allocated := after.TotalAlloc - before.TotalAlloc
+	t.Logf("allocated %d bytes to move one claim past %d bytes of unrelated text", allocated, 64*size)
+	if allocated >= 64*size {
+		t.Fatal("allocated the size of the skipped bodies")
+	}
+}
+
+func TestRefileRefusalLeavesUnfinishedLines(t *testing.T) {
+	s, _ := openStore(t)
+	a := put(t, s, acme, sourced("First release on Monday", jane))
+	put(t, s, acmeMig, sourced("Another release on Friday", jane))
+	s.Close()
+	files := map[string]string{}
+	for _, ns := range []Namespace{acme, acmeMig} {
+		path := s.path(ns)
+		files[path] = readFile(t, path) + "{"
+		writeFile(t, path, files[path])
+	}
+	if _, err := s.Refile(acme, acmeMig, []string{a.ID, "unknown"}, "owner"); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	for path, before := range files {
+		if readFile(t, path) != before {
+			t.Fatal("refusal changed", path)
+		}
+	}
+}
+
+func TestRefileNamedHistoryAndLaterCorrection(t *testing.T) {
+	s, _ := openStore(t)
+	rejected := put(t, s, acme, sourced("This proposal was rejected", bot))
+	if err := s.Reject(acme, rejected.ID, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	live := put(t, s, acme, sourced("Initial release on Monday", jane))
+	ids := []string{rejected.ID, live.ID}
+	moved, err := s.Refile(acme, acmeMig, ids, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	correction := sourced("Updated release on Tuesday", jane)
+	correction.Supersedes = []string{moved[live.ID]}
+	correction = put(t, s, acmeMig, correction)
+	s.Close()
+	before := readFile(t, s.path(acmeMig))
+	again, err := s.Refile(acme, acmeMig, ids, "owner")
+	if err != nil || !maps.Equal(moved, again) || readFile(t, s.path(acmeMig)) != before {
+		t.Fatal(again, err)
+	}
+	if _, st, _, err := s.Lookup(acmeMig, moved[live.ID]); err != nil || st.History != Superseded || st.By != correction.ID {
+		t.Fatal(st, err)
+	}
+	if _, st, _, err := s.Lookup(acmeMig, moved[rejected.ID]); err != nil || st.History != Rejected {
+		t.Fatal(st, err)
 	}
 }
