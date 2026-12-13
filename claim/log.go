@@ -67,8 +67,13 @@ type nsLog struct {
 	by     map[string]string // superseded or retracted id -> the claim that did it
 
 	unfinished int64                    // bytes to discard after validation on a writable open
-	moves      []transfer               // outgoing transfers awaiting a recovery check at open
 	snap       atomic.Pointer[snapshot] // what readers see; replaced, never changed
+
+	// move is the last outgoing transfer while its import may be missing in
+	// the destination. With one writer per store only the last refile line can
+	// lack its import, so recovery opens at most one other namespace. Set by
+	// replay and by refile, cleared by recovery; Store.opening guards it.
+	move *transfer
 }
 
 // snapshot is the working tree of a namespace: the live claims and the
@@ -239,7 +244,7 @@ func (l *nsLog) fold(read func(func(entry)) error) (snapshot, error) {
 			}
 			l.markMoved(m)
 			if !l.readOnly {
-				l.moves = append(l.moves, m)
+				l.move = &m
 			}
 		}
 	})

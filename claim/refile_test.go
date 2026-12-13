@@ -540,3 +540,63 @@ func TestRefileNamedHistoryAndLaterCorrection(t *testing.T) {
 		t.Fatal(st, err)
 	}
 }
+
+// Opening an origin checks only its last move, so a host that refiled to many
+// namespaces does not hold them all in memory.
+func TestRefileOpenChecksOnlyTheLastMove(t *testing.T) {
+	s, dir := openStore(t)
+	for i := range 5 {
+		c := put(t, s, acme, sourced(fmt.Sprintf("ACME runs OrderApp release %d", i), jane))
+		to := Namespace{Org: "acme", Engagement: fmt.Sprintf("release-%d", i)}
+		if _, err := s.Refile(acme, to, []string{c.ID}, "jane"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	again, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	liveIn(t, again, acme)
+	var open []string
+	for ns := range again.logs.Range {
+		open = append(open, ns.(Namespace).String())
+	}
+	slices.Sort(open)
+	if want := []string{"acme", "acme/release-4"}; !slices.Equal(open, want) {
+		t.Fatalf("open namespaces %v, want %v", open, want)
+	}
+}
+
+// An import that fails in a running process is written before the next move
+// out of the same origin, because only the last move is checked at open.
+func TestRefileRetriesAFailedImportBeforeTheNextMove(t *testing.T) {
+	s, dir := openStore(t)
+	first := put(t, s, acme, sourced("The migration starts on 2026-11-03", jane))
+	second := put(t, s, acme, sourced("The warehouse API is REST over HTTPS", jane))
+	put(t, s, acmeMig, sourced("The cutover needs a freeze of two days", jane))
+	dst, err := s.log(acmeMig, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst.f.Close() // the disk refuses the import
+	if _, err := s.Refile(acme, acmeMig, []string{first.ID}, "jane"); err == nil {
+		t.Fatal("refile with a closed destination succeeded")
+	}
+	if dst.f, err = os.OpenFile(s.path(acmeMig), os.O_RDWR|os.O_APPEND, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Refile(acme, acmeAPI, []string{second.ID}, "jane"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	again, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	if got := liveIn(t, again, acmeMig); !slices.Contains(got, "acme/migration:"+first.Text) {
+		t.Fatalf("first move lost: %v", got)
+	}
+}

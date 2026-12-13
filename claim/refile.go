@@ -3,6 +3,7 @@ package claim
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -100,11 +101,11 @@ func (s *Store) refile(from, to Namespace, ids []string, user string, check bool
 		}
 		return result, nil
 	}
-	events, line, err := src.importLine(to, set)
+	moved, events, line, err := src.importLine(to, set)
 	if err != nil {
 		return nil, err
 	}
-	m := transfer{typeRefile, to.String(), set, Author{Kind: User, ID: user}, src.now()}
+	m := transfer{typeRefile, to.String(), moved, Author{Kind: User, ID: user}, src.now()}
 	out, err := moveLine(m)
 	if err != nil {
 		return nil, err
@@ -125,13 +126,15 @@ func (s *Store) refile(from, to Namespace, ids []string, user string, check bool
 			return nil, err
 		}
 		src.markMoved(m)
+		src.move = &m // until the import is written; the next refile from src retries it
 		old := src.snap.Load()
 		src.snap.Store(&snapshot{live: remaining(old.live, set), proposals: remaining(old.proposals, set)})
 		if err := dst.receive(events, line); err != nil {
 			return nil, err
 		}
+		src.move = nil
 	}
-	for old, id := range set {
+	for old, id := range moved {
 		result[old] = id
 	}
 	return result, nil
@@ -212,42 +215,45 @@ func (l *nsLog) chain(ids []string, to Namespace) (map[string]string, error) {
 	return set, nil
 }
 
-// importLine renames in log order. Each link was to an earlier claim.
-func (l *nsLog) importLine(to Namespace, ids map[string]string) ([]event, []byte, error) {
+// importLine builds the import of the claims ids names and their decisions.
+// It returns each old id with its new id and leaves ids unchanged. It renames
+// in log order, so each link names a claim it already renamed.
+func (l *nsLog) importLine(to Namespace, ids map[string]string) (map[string]string, []event, []byte, error) {
+	renamed := maps.Clone(ids)
 	var events []event
 	err := l.scan(false, selectEntries(ids), func(e entry) error {
 		switch e.Type {
 		case typeClaim:
-			if _, ok := ids[e.ID]; !ok {
+			if _, ok := renamed[e.ID]; !ok {
 				return nil
 			}
 			c := e.Claim
 			c.RefiledFrom = c.ID
 			for i, id := range c.Supersedes {
-				c.Supersedes[i] = ids[id]
+				c.Supersedes[i] = renamed[id]
 			}
 			for i, id := range c.Challenges {
-				c.Challenges[i] = ids[id]
+				c.Challenges[i] = renamed[id]
 			}
-			c.Retracted = ids[c.Retracted]
+			c.Retracted = renamed[c.Retracted]
 			c.ID = contentID(to, c)
-			ids[e.ID] = c.ID
+			renamed[e.ID] = c.ID
 			events = append(events, event{Claim: &c})
 		case typeDecision:
-			if id, ok := ids[e.ClaimID]; ok {
+			if id, ok := renamed[e.ClaimID]; ok {
 				events = append(events, event{Decision: &decision{id, e.Outcome, e.Author, e.RecordedAt}})
 			}
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	line, err := moveLine(struct {
 		Type   string  `json:"type"`
 		Events []event `json:"events"`
 	}{typeImport, events})
-	return events, line, err
+	return renamed, events, line, err
 }
 
 // moveLine checks the exact encoded size, including the scanner's newline.
@@ -314,7 +320,7 @@ func (l *nsLog) finish(dst *nsLog, m transfer) error {
 		}
 		break
 	}
-	events, line, err := l.importLine(dst.ns, m.IDs)
+	_, events, line, err := l.importLine(dst.ns, m.IDs)
 	if err != nil {
 		return err
 	}

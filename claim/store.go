@@ -78,8 +78,11 @@ type Store struct {
 	dir      string
 	readOnly bool // OpenStoreReadOnly: never creates or writes
 
-	opening sync.Mutex // serialises opening a namespace
-	logs    sync.Map   // Namespace -> *nsLog; an entry is never replaced
+	// opening serialises opening a namespace and every refile. Take it
+	// before any nsLog.mu, never while holding one: refile holds it while it
+	// takes both logs' locks.
+	opening sync.Mutex
+	logs    sync.Map // Namespace -> *nsLog; an entry is never replaced
 }
 
 // OpenStore opens the vault's claims in dir, creating dir if missing.
@@ -194,40 +197,54 @@ func (b *opening) load(ns Namespace, create bool) (*nsLog, error) {
 	return l, nil
 }
 
-// publish follows transfers once per namespace, even on a round trip.
-// A refile caller already holds the locks of src and dst.
+// publish recovers every log this batch opened, then makes them visible.
+// A refile caller passes the logs it holds locked; src is recovered even when
+// it was open before, because an import that failed in this process leaves
+// its move behind.
 func (b *opening) publish(src, dst *nsLog) error {
-	for i := 0; i < len(b.queue); i++ {
-		l := b.queue[i]
-		if err := l.repairTail(); err != nil {
+	if src != nil {
+		if err := b.recover(src, src, dst); err != nil {
 			return err
 		}
-		for _, m := range l.moves {
-			to, err := ParseNamespace(m.To)
-			if err != nil {
-				return err
-			}
-			target, err := b.load(to, true)
-			if err != nil {
-				return err
-			}
-			if target != src && target != dst {
-				target.mu.Lock()
-			}
-			err = l.finish(target, m)
-			if target != src && target != dst {
-				target.mu.Unlock()
-			}
-			if err != nil {
-				return err
-			}
+	}
+	for i := 0; i < len(b.queue); i++ {
+		if err := b.recover(b.queue[i], src, dst); err != nil {
+			return err
 		}
-		l.moves = nil
 	}
 	for _, l := range b.queue {
 		b.s.logs.Store(l.ns, l)
 	}
 	b.queue = nil
+	return nil
+}
+
+// recover cuts l's unfinished line and finishes its last move. Opening the
+// target queues it, so publish recovers it in turn.
+func (b *opening) recover(l, src, dst *nsLog) error {
+	if err := l.repairTail(); err != nil {
+		return err
+	}
+	m := l.move
+	if m == nil {
+		return nil
+	}
+	to, err := ParseNamespace(m.To)
+	if err != nil {
+		return err
+	}
+	target, err := b.load(to, true)
+	if err != nil {
+		return err
+	}
+	if target != src && target != dst {
+		target.mu.Lock()
+		defer target.mu.Unlock()
+	}
+	if err := l.finish(target, *m); err != nil {
+		return err
+	}
+	l.move = nil
 	return nil
 }
 
