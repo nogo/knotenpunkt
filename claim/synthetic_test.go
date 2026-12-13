@@ -14,7 +14,7 @@ const syntheticVault = "../testdata/synthetic-vault"
 // loadSynthetic replays the synthetic vault's sidenote log into a Store through
 // the public API: sessions propose, the user confirms. It returns the store's
 // id for each fixture id, since the store makes ids from content.
-func loadSynthetic(t *testing.T) (*Store, map[string]string) {
+func loadSynthetic(t testing.TB) (*Store, map[string]string) {
 	t.Helper()
 	s, _ := openStore(t)
 	files, err := filepath.Glob(filepath.Join(syntheticVault, "log", "*", "????-??-??.jsonl"))

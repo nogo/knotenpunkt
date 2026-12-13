@@ -20,7 +20,7 @@ var (
 	orderShop = Namespace{Org: "orderapp", Engagement: "checkout"}
 )
 
-func openStore(t *testing.T) (*Store, string) {
+func openStore(t testing.TB) (*Store, string) {
 	t.Helper()
 	dir := t.TempDir()
 	s, err := OpenStore(dir)
@@ -31,7 +31,7 @@ func openStore(t *testing.T) (*Store, string) {
 	return s, dir
 }
 
-func put(t *testing.T, s *Store, ns Namespace, c Claim) Claim {
+func put(t testing.TB, s *Store, ns Namespace, c Claim) Claim {
 	t.Helper()
 	got, err := s.Append(ns, c)
 	if err != nil {
