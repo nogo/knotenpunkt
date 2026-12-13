@@ -16,11 +16,11 @@
 - Equal scores sort by newer `asof`, then ascending id. Recall uses the existing live fold and stores no index.
 - `Log.Recall` accepts text, a limit and optional excluded ids. `Log.RecallClaim` accepts a claim and excludes its `supersedes` and `challenges` links, including before the claim enters the log.
 
-## Decided 2026-10-24 — frozen oracle from sidenote logs
+## Decided 2026-10-24 — frozen oracle from host logs
 
-The oracle reads sidenote records directly, without the claim package or external dependencies. Its only persistent output is a new JSONL file outside the vault and this repository. The file has owner-only permissions. Existing output files are refused.
+The oracle reads the original host's records directly, without the claim package or external dependencies. Its only persistent output is a new JSONL file outside the vault and this repository. The file has owner-only permissions. Existing output files are refused.
 
-The fold follows sidenote's `internal/ledger` (checked 2026-10-25). A record's `author` is an object, and only `author.kind: "user"` confirms a claim directly. `supersedes` and `challenges` are lists of ids. Decisions apply in record id order (UUIDv7, so time order); the first decision on a claim wins, and a decision not made by the user is ignored, as sidenote refuses both. Only confirmed records supersede or retract claims. Historical confirmed claims remain available for conflict pairs. Retraction markers and revisions with equal text after removing whitespace and folding case supply no conflict label. Both endpoints of a challenge must be confirmed.
+The fold follows the original host's `internal/ledger` (checked 2026-10-25). A record's `author` is an object, and only `author.kind: "user"` confirms a claim directly. `supersedes` and `challenges` are lists of ids. Decisions apply in record id order (UUIDv7, so time order); the first decision on a claim wins, and a decision not made by the user is ignored, as the host refuses both. Only confirmed records supersede or retract claims. Historical confirmed claims remain available for conflict pairs. Retraction markers and revisions with equal text after removing whitespace and folding case supply no conflict label. Both endpoints of a challenge must be confirmed.
 
 The reader opens each log read-only and captures its length before reading records. It takes no locks. An unfinished final line is omitted and counted, so a concurrent append cannot produce a malformed record error. This is a bounded view of each file, not a transaction across files. A later run can include newly appended records.
 
@@ -75,15 +75,15 @@ Counts describe read claim records, confirmed claim identifiers, live claims, an
 ## Decided 2026-11-24 — knotenpunkt owns the claims, behind a backend interface
 
 - **knotenpunkt owns the claim spec and its storage.** Claims flow from a host into knotenpunkt, and knotenpunkt decides how they are stored. A host keeps no claim log of its own, so there is one truth for claims.
-- Storage may sit behind an interface, as faden's `Store` does. The backends are knotenpunkt's: the JSONL files of "namespaces" first, an in-memory one for tests if a test needs it. The interface serves knotenpunkt's own backends, not a host that stores claims elsewhere. Not built: `claim` opens its files directly until a second backend is needed.
+- Storage may sit behind an interface that Knotenpunkt owns. The backends are knotenpunkt's: the JSONL files of "namespaces" first, an in-memory one for tests if a test needs it. The interface serves knotenpunkt's own backends, not a host that stores claims elsewhere. Not built: `claim` opens its files directly until a second backend is needed.
 - A host writes its own records and its claims in two commits. A repeated `Append` is a retry and writes nothing ("content ids"), so a host appends after its own commit and appends again after a restart.
 - Rejected: claims inside the host's log, with knotenpunkt as a library over it. The host would then own a copy of the spec and the second truth.
 
-## Decided 2026-11-24 — what sidenote needs to embed the store
+## Decided 2026-11-24 — what a host needs to embed the store
 
-- **`Store.Check(ns, c)` says why `Append` would refuse c, and writes and creates nothing.** A retry of a live or pending claim passes; a claim that is history returns its `*HistoryError`. sidenote checks a harness's lines with it before anything is recorded.
+- **`Store.Check(ns, c)` says why `Append` would refuse c, and writes and creates nothing.** A retry of a live or pending claim passes; a claim that is history returns its `*HistoryError`. The host checks a harness's lines with it before anything is recorded.
 - **`Store.Lookup(ns, id)` returns a claim's body while it is live or pending, and its `Standing`:** live, pending, or its `History` and the claim that took it out. It looks in ns itself, never in its org. `IDOf(ns, c)` is the id `Append` would record c under.
-- **A proposal that repeats a live claim or an open proposal is refused:** equal text, ignoring case and spacing, and the same source system and ref, or both without a source. A claim is no repeat of one it supersedes or retracts. A user's own claim is never a repeat. The compare walks both texts and allocates nothing, so proposing still costs the same in a large namespace. Ported from sidenote's intake check, where it stopped intake run twice from doubling what the user confirmed.
+- **A proposal that repeats a live claim or an open proposal is refused:** equal text, ignoring case and spacing, and the same source system and ref, or both without a source. A claim is no repeat of one it supersedes or retracts. A user's own claim is never a repeat. The compare walks both texts and allocates nothing, so proposing still costs the same in a large namespace. Ported from the first host's intake check, where it stopped intake run twice from doubling what the user confirmed.
 - **A committed claim needs a party that is more than white space.**
 - **`OpenStoreReadOnly(dir)` reads beside a writer.** It creates nothing, every write returns `ErrReadOnly`, and a namespace is read once, when a call first names it.
 - **A last line without its newline is unfinished.** Replay skips it. A writable log cuts it off at open, so the next append starts on a clean line. Rejected: refusing to open, because a write cut off by a crash would then stop the host.
@@ -135,7 +135,7 @@ Counts describe read claim records, confirmed claim identifiers, live claims, an
 - Keep full selection for small views. An E5 index pins one view and stores normalized vectors in iteration order. Supply a memory budget in bytes. Replace the index when the view changes. Never reuse an earlier view after changing access rights.
 - The embedding endpoint receives the view's texts and each question. Only use trusted endpoints. Compute cosine similarity against the full index. Keep at most 32 candidates and let the chat model choose up to five. Never interpret proximity alone as an answer.
 - Five candidates lost evidence on the original questions. With 32 candidates from 100 claims per query, E5 and Qwen found all required facts for 17 of 20 current questions. Full selection on the original small views found 19. The scale test uses repetitive invented distractors, so it only establishes feasibility.
-- At 100, 1,000 and 10,000 claims, multilingual E5 small FP32 retained 153,600, 1,536,000 and 15,360,000 bytes of vectors respectively. These exclude the view, temporary allocations and model memory. Building took 0.33, 3.25 and 38.47 seconds on friday. At 10,000 claims the four searches took 8–10 ms each before chat selection. Model latency varies with load.
+- At 100, 1,000 and 10,000 claims, multilingual E5 small FP32 retained 153,600, 1,536,000 and 15,360,000 bytes of vectors respectively. These exclude the view, temporary allocations and model memory. Building took 0.33, 3.25 and 38.47 seconds on the test machine. At 10,000 claims the four searches took 8–10 ms each before chat selection. Model latency varies with load.
 
 ## Decided 2026-12-13 — evidence review and learning
 

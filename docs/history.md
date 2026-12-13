@@ -2,7 +2,7 @@
 
 What each version tried, how it was built, why it stalled, and what it did differently. Read this before you start a sixth. This file is self-contained: it assumes no access to the old repos.
 
-Sources (on nogobook): `~/Development/archive/20251029_knotenpunkt` (v0), `~/Development/archive/20260408_knotenpunkt/{alpha,beta,delta,testruns,experiments,Knotenpunkt.xlsx}`, `synapse-garage/projects/knotenpunkt` (gamma), `synapse-garage/experiments/exp-002-repo-nav`, `exp-003-agentic-nav`.
+Sources include the archived code and design notes for v0, alpha, beta, delta and gamma, the evaluation workbook and experiments 002 and 003.
 
 ## Terms
 
@@ -10,9 +10,9 @@ Sources (on nogobook): `~/Development/archive/20251029_knotenpunkt` (v0), `~/Dev
 - **MCP** (Model Context Protocol). The protocol that lets Claude Code or Cursor call a tool server. Every version except v0 used MCP as its main interface.
 - **Graph.** Nodes (functions, files, docs, people) and typed edges (calls, imports, authored_by). Every version made this graph the core idea.
 - **Semantic search.** Find text by meaning with vector embeddings, not by exact words.
-- **Forge / WU.** forge is the owner's script that runs one Claude session per Work Unit (WU). A WU is a small spec with a verify step. Beta and gamma were built WU by WU.
-- **Oracle.** A test outside the system that decides "good enough". Example: a frozen question set with known answers. This is the rule of synapse-garage: no oracle, no project.
-- **wire.** The owner's local OpenAI-compatible inference service. Gamma used it as its LLM backend.
+- **Work unit (WU).** Each unit contains a small task and a verification step. A local runner started a separate coding session for each unit in beta and gamma.
+- **Oracle.** A test outside the system that defines success, such as a frozen question set with known answers.
+- **Inference service.** Gamma used a local model endpoint to run its language model.
 
 ## Timeline
 
@@ -24,7 +24,7 @@ Sources (on nogobook): `~/Development/archive/20251029_knotenpunkt` (v0), `~/Dev
 | delta | 2026-03 | docs only, 1,200 lines | Gamma's design, plus an adversarial review of it |
 | gamma | 2026-03-30 → 2026-04-15 | 154 commits, 55k lines Go, ~75 WUs + Horizon 2 | "Project knowledge system": 3 layers, a graph that learns from use |
 
-Not versions: `membrane/` is a third-party repo (Bennett Schwartz, GustyCube/membrane), an episodic memory layer for agents. Beta studied it for ideas (decay, revision, trust gating). `experiments/adaptive-lora` is a beta-era experiment, covered under beta.
+Beta also studied an external memory system for ideas about decay, revision and trust. The beta section covers the separate fine-tuning experiment.
 
 ---
 
@@ -77,7 +77,7 @@ The plain lookup and search tools worked. **The graph-specific tools scored wors
 
 **How it was built.**
 - Same git history as alpha, restructured into `core/` (domain + ports) with adapters around it.
-- Milestones M0–M19 in February, steered by `.work/ORCHESTRATOR.md` and `DISCOVERY.md` (an AI-led planning script that cites the MCP tools as evidence). Then forge WUs 01–45 in March.
+- Milestones M0–M19 in February, steered by `.work/ORCHESTRATOR.md` and `DISCOVERY.md` (an AI-led planning script that cites the MCP tools as evidence). Then work units 01–45 in March.
 - Key milestones:
   - M8 self-hosting: knotenpunkt indexes itself.
   - M4 "graph-native search": FTS5 over summaries + content + vectors, ranked by graph centrality (how many edges point at a node).
@@ -131,8 +131,8 @@ The review found real problems:
 - Packages: `core/{graph,domain,port,traverse,compute,briefing}` (stdlib only, checked by a boundary test), `analysis` (parsers: Go, TS, PHP, Python, Rust, Bash, Twig, HTML, CSS, Markdown), `ingest`, `storage`, `query` (hybrid FTS5 + vector with RRF fusion), `llm/{enrich,embed,synthesize}`, `tools`, `adapter/{mcp,http}`.
 - Graph model fixed up front: 10 node kinds (Symbol, Document, Section, File, Tag, Contributor, Concept, Decision, Conversation, Artifact) and 19 edge types. IDs are kind-prefixed qualified names (`symbol:pkg.Func`, `doc:docs/README.md`).
 - MCP tools: `info`, `find`, `search`, `analyze`, `graph`, `impact`, `architecture`, `dead_code`, `experts`, `knowledge`, `read_code`, `ask`.
-- Two modes: "structural" (no LLM) and "full" (LLM via wire). It runs as a systemd user service.
-- Process: a frozen roadmap of 44 WUs in 8 phases, then Horizon 2 (H2-01 … H2-46), all run by the forge runner. `project.md` even specifies a 7-agent team (lead, core, parser, storage, ingest, intelligence, adapter).
+- Two modes: "structural" (no LLM) and "full" (LLM via the local service). It runs as a systemd user service.
+- Process: a frozen roadmap of 44 WUs in 8 phases, then Horizon 2 (H2-01 … H2-46), all run by the local runner. `project.md` even specifies a 7-agent team (lead, core, parser, storage, ingest, intelligence, adapter).
 - WU 12 was a validation spike that gated the rest.
 - `cmd/bench` is a model-selection bench: Bayesian scores for purpose, concept, chat and tool-call fixtures. It picks an LLM. It does not test answers to real questions.
 
@@ -154,7 +154,7 @@ The review found real problems:
 
 ## After gamma — the premise was finally tested (June 2026)
 
-- **exp-002** (2026-06-22): 15 frozen German questions over a Symfony PHP repo (a different repo from beta's pilot), with exact code identifiers as answers. Single model (Qwen3.6-27B via wire), substring scorer.
+- **exp-002** (2026-06-22): 15 frozen German questions over a Symfony PHP repo (a different repo from beta's pilot), with exact code identifiers as answers. Single model (Qwen3.6-27B via the local service), substring scorer.
   - Semantic retrieval with `nomic-embed-text-v2-moe`: **86%** (multi-hop 87%).
   - ripgrep: 40%. ctags structure: 40%. Cheap ctags graph: **26%, the worst and most expensive**.
   - The embedder choice was the strongest lever, bigger than the choice of method.

@@ -1,6 +1,6 @@
 # Knotenpunkt — agent instructions
 
-An embeddable claim layer: the claim record, its rules, its log and a decide step. Other systems (first sidenote) embed it as their only claim store.
+An embeddable claim layer: the claim record, its rules, its log and a decide step. Host applications embed it as their only claim store.
 It is a personal project, built issue by issue (`gh issue list`).
 
 ## Read first
@@ -8,7 +8,7 @@ It is a personal project, built issue by issue (`gh issue list`).
 - `docs/project.md`: the north star (vision, outcome, constraints, open questions). If a change doesn't serve it, it doesn't belong.
 - `docs/history.md`: five earlier versions, and why each stalled. Don't repeat the pattern.
 - `CODING_STANDARDS.md`: the Go rules a review checks against.
-- The claim model comes from sidenote: `github.com/nogo/sidenote`, `docs/claim-system.md` and `docs/decisions.md` ("Decided 2026-09-30 — claims"), with the code in `internal/ledger/claim.go` and `internal/vault/claim.go`.
+- The original host defined the claim model in `docs/claim-system.md` and `docs/decisions.md` ("Decided 2026-09-30 — claims"), with the code in `internal/ledger/claim.go` and `internal/vault/claim.go`.
 
 ## Stack
 

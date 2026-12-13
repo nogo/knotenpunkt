@@ -1,10 +1,10 @@
 # Intake check and question gate on synthetic vaults
 
-Experiments of 2026-10-25/26 on friday (llama-server router, one model at a time). The spikes (`spikes/intake`, `spikes/gate`, plan in `spikes/NIGHT.md`) are in commit 492e2de; they were removed after. All data is invented: the synthetic vaults (`testdata/synthetic-vault`, `testdata/synthetic-vault-de`), plus Codex-written hard pairs, extra claims, source documents and questions. Codex's labels were not checked by the owner. Treat the numbers as direction: the claims are cleaner than real ones.
+Experiments of 2026-10-25/26 on the test machine (llama-server router, one model at a time). The spikes (`spikes/intake`, `spikes/gate`, plan in `spikes/NIGHT.md`) are in commit 492e2de; they were removed after. All data is invented: the synthetic vaults (`testdata/synthetic-vault`, `testdata/synthetic-vault-de`), plus Codex-written hard pairs, extra claims, source documents and questions. Codex's labels were not checked by the owner. Treat the numbers as direction: the claims are cleaner than real ones.
 
 ## Result
 
-- **Decide works without recall inside a namespace.** Judging a proposal against every claim its namespace reads found 36 of 36 planned conflicts (qwen-moe, threshold 0.7), in an English-majority and a German-majority vault, at about 10 s per proposal for 16 claims.
+- **Decide works without recall inside a namespace.** Judging a proposal against every claim its namespace reads found 36 of 36 planned conflicts in the English-majority vault and 35 of 36 in the German-majority vault (qwen-moe, threshold 0.7), at about 10 s per proposal for 16 claims.
 - **Word-overlap recall must not gate decide.** Top-5 overlap hid a quarter of the cross-language conflicts (3 of 12 English-majority, 6 of 24 German-majority) and 5 of 6 cross-language gate answers.
 - **Size costs time, not precision.** 184 harmless extra claims in one namespace caused no false alarm at any size up to 200; time grows linearly to about 2 minutes per proposal at 200 claims.
 - **The question gate is precise.** No model said "yes" to a question the claims do not answer (0 of 24 for every model). qwen-moe answered 17 of 18 answerable questions with "yes" at 1.2 s.

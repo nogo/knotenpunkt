@@ -1,10 +1,10 @@
 # jev in a proactive news agent — what applies to decide
 
-Read on 2026-10-26: `github.com/disler/pi-durable-news-agent` (IndyDevDan, MIT, video of 2026-10-19 "Pi Durable Agent curates news: hype, fact or signal"). Only the README, the jev package and the jev commands were read. The video transcript was not available. Nothing was run, so no number below is measured here.
+On 2026-10-26 I reviewed the README, decision package and commands of an external news agent. The author published the code under the MIT license. I could not check the video transcript. The figures below come from the author's documentation.
 
 ## What the project is
 
-A news agent built on pi-durable (Earendil's TypeScript harness). A cron tick wakes it and it reads about 28 sources. A cascade of cheap judges filters the items, and an expensive agent writes cards only for the items that survive. The author's formula is "proactive agent = durable agent + trigger + sandbox".
+The news agent runs in a TypeScript harness. A cron tick wakes it and it reads about 28 sources. A cascade of cheap judges filters the items, and an expensive agent writes cards only for the items that survive. The author's formula is "proactive agent = durable agent + trigger + sandbox".
 
 ## jev is System One as a service
 
