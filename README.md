@@ -89,6 +89,7 @@ if err != nil {
 // A system proposes. The claim waits for a person.
 p, err := store.Append(ns, claim.Claim{
 	Text:   "The OrderApp cutover finishes before the December freeze.",
+	Quote:  "The OrderApp cutover finishes before the December freeze.",
 	Trust:  claim.Sourced,
 	AsOf:   "2026-10-20",
 	Source: &claim.Source{System: "myapp", Ref: "doc/42", Version: "v3"},
@@ -135,6 +136,39 @@ for c := range live {
 A claim by a `claim.User` is live at once. A claim by a `claim.Proposer` waits in `store.Proposals(ns)` until a person calls `store.Confirm` or `store.Reject`.
 A claim's id is the hash of its namespace and content, as in git: appending the same claim again writes nothing and returns it. If the claim is history by then, `Append` returns a `*claim.HistoryError` that says whether it was rejected, superseded or retracted, and by which claim.
 To correct a claim, append a new one with `Supersedes: []string{oldID}`. To carry a fact into another namespace, append a new claim there with `Source: claim.Cite(ns, id)`; never copy it.
+
+## Retrieve evidence for a question
+
+Use a snapshot to keep selection and review on the same set of facts.
+For a question about a past date, set `claim.Cutoff{Effective: "2026-09-01"}`.
+For what you knew at a particular instant, set `Known` to a Go `time.Time`.
+You can combine both filters. Use `HistoricalEvidence` with an empty cutoff to compare versions.
+
+```go
+view, err := store.Snapshot(ns, claim.Cutoff{})
+if err != nil {
+    return err
+}
+review, err := judge.Review(ctx, view, question, nil)
+if err != nil {
+    return err
+}
+```
+
+Set a deadline on `ctx`. Only configure model endpoints authorized to read the question and all the claims in the view.
+For offline search use `view.Recall(question, 5)`. It compares words and needs no model.
+
+- If `review.Coverage` is `decide.Sufficient`, cite the claims in `review.Evidence`. Preserve their trust and attribution.
+- If the evidence conflicts, show both sides. Check `review.Conflicts` for additional challengers and `MoreConflicts` for overflow.
+- If evidence is missing or incomplete, investigate in the host. Pass a source checker in place of `nil` to flag changes.
+- If a person confirms new evidence, take a fresh snapshot and repeat the question. Review never writes to the log.
+
+For views above 32 claims, use a second `decide.Client` configured for multilingual E5.
+Build `index, err := embed.Index(ctx, view, 32<<20)` once per view.
+Check the error before calling `judge.ReviewFrom(ctx, index, question, 32, nil)`.
+This example budgets 32 MiB for vectors. The index retains its original snapshot.
+Discard it after writes or changes in access. A model request still has an 8192-byte prompt budget.
+If a request exceeds the budget, reduce the number of candidates. This can hide evidence.
 
 ## What the host owns
 
