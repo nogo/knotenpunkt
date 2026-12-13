@@ -189,3 +189,38 @@ func BenchmarkRetrievalOracle(b *testing.B) {
 		i++
 	}
 }
+
+// CheckHistoryQuestions scores the historical subset separately. Only this
+// explicit query may return superseded evidence.
+func CheckHistoryQuestions(t *testing.T, retrieve func(*Store, Namespace, string, string) ([]Version, error)) {
+	store, ids := loadSynthetic(t)
+	for _, q := range retrievalQuestions {
+		if q.group != "history" {
+			continue
+		}
+		// The caller supplies structured dates. The oracle has one dated query.
+		through := ""
+		if q.text == "What was the migration budget on 2026-09-01?" {
+			through = "2026-09-01"
+		}
+		versions, err := retrieve(store, q.ns, q.text, through)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, v := range versions {
+			for name, id := range ids {
+				if id == v.Claim.ID {
+					got = append(got, name)
+				}
+			}
+		}
+		want := strings.Fields(q.need)
+		t.Logf("%s need %v got %v", q.text, want, got)
+		slices.Sort(want)
+		slices.Sort(got)
+		if len(versions) != len(want) || !slices.Equal(got, want) {
+			t.Errorf("incomplete or off-target evidence for %q", q.text)
+		}
+	}
+}

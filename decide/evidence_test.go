@@ -71,3 +71,38 @@ func TestSelectionRejectsInvalidEvidence(t *testing.T) {
 		}
 	}
 }
+
+// TestHistoricalCutoff checks that later facts never reach the model.
+func TestHistoricalCutoff(t *testing.T) {
+	store, err := claim.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ns := claim.Namespace{Org: "acme"}
+	fact := claim.Claim{Author: claim.Author{Kind: claim.User, ID: "user"}, Trust: claim.Position, Text: "The early position", AsOf: "2026-01-01"}
+	old, err := store.Append(ns, fact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fact.Text = "The later position"
+	fact.AsOf = "2026-02-01"
+	fact.Supersedes = []string{old.ID}
+	replacement, err := store.Append(ns, fact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(io.LimitReader(r.Body, 16384))
+		if strings.Contains(string(data), "later") || !strings.Contains(string(data), "early") {
+			t.Error("wrong cutoff")
+		}
+		fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"content":"[1]"}}]}`)
+	}))
+	defer srv.Close()
+	c := Client{BaseURL: srv.URL}
+	got, err := c.HistoricalEvidence(t.Context(), store, ns, "What was the position?", old.AsOf)
+	if err != nil || len(got) != 1 || got[0].Claim.ID != old.ID || got[0].SupersededBy != replacement.ID {
+		t.Fatalf("history %v %v", got, err)
+	}
+}

@@ -119,3 +119,13 @@ Counts describe read claim records, confirmed claim identifiers, live claims, an
 - Read one snapshot. Send the numbered texts with the question. Accept up to five distinct indices and return the original claims in that order. The model cannot write claims or supply new evidence. Callers must still check trust and sources. An empty selection means the model found no evidence. It can miss relevant facts.
 - Bound the first version to 32 claims and 8192 bytes for the numbered list and question. Return `decide.ErrEvidenceLimit` before sending anything if either limit fails. Filtering by word overlap first would hide answers in other languages. The model must support structured JSON output. A malformed or incomplete response is an error.
 - On the 30 synthetic questions, Qwen3.6-35B-A3B found complete evidence for 19 of 20 current questions, compared with 12 for word overlap. It returned nothing for all five unanswerable questions and all five historical questions. The labels await independent review. Run `TestLiveEvidence` with the same environment as `TestLiveDecide`.
+
+## Decided 2026-12-13 — historical evidence
+
+- Use `Store.Versions` for a bounded view of live and superseded claims. Each version identifies its replacement. Scan each readable log once on demand and check current standings so moved bodies stay out of their former namespace. Exclude rejected, pending and retracted claims.
+- The date a claim describes is its `AsOf`. It can differ from the date of confirmation. This view answers questions about changes in accepted facts.
+- Only an explicit call to `HistoricalEvidence` sends superseded texts to the configured model. Label each version with its effective date and current standing. Preserve the same request bounds as `Evidence`. Never infer the historical mode from keywords in a question.
+- The caller may supply an inclusive ISO date to exclude later facts before sending the prompt. The model alone selected both the original and the revised budget for a question about the original date. Use a snapshot for a date and a list of versions for comparisons.
+
+- A snapshot can filter by effective date, by the instant of recording and confirmation, or both. Replay eligible events through the usual fold. A dated selection sees only surviving facts at the cutoff. The later label “superseded” caused the model to omit a valid past fact.
+- Apply current access boundaries to every historical read. A move carries original event times to the destination. The origin no longer exposes the bodies even for earlier dates. The log does not record an import timestamp.
