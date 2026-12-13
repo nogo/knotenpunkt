@@ -129,3 +129,10 @@ Counts describe read claim records, confirmed claim identifiers, live claims, an
 
 - A snapshot can filter by effective date, by the instant of recording and confirmation, or both. Replay eligible events through the usual fold. A dated selection sees only surviving facts at the cutoff. The later label “superseded” caused the model to omit a valid past fact.
 - Apply current access boundaries to every historical read. A move carries original event times to the destination. The origin no longer exposes the bodies even for earlier dates. The log does not record an import timestamp.
+
+## Decided 2026-12-13 — optional E5 retrieval for larger views
+
+- Keep full selection for small views. An E5 index pins one view and stores normalized vectors in iteration order. Supply a memory budget in bytes. Replace the index when the view changes. Never reuse an earlier view after changing access rights.
+- The embedding endpoint receives the view's texts and each question. Only use trusted endpoints. Compute cosine similarity against the full index. Keep at most 32 candidates and let the chat model choose up to five. Never interpret proximity alone as an answer.
+- Five candidates lost evidence on the original questions. With 32 candidates from 100 claims per query, E5 and Qwen found all required facts for 17 of 20 current questions. Full selection on the original small views found 19. The scale test uses repetitive invented distractors, so it only establishes feasibility.
+- At 100, 1,000 and 10,000 claims, multilingual E5 small FP32 retained 153,600, 1,536,000 and 15,360,000 bytes of vectors respectively. These exclude the view, temporary allocations and model memory. Building took 0.33, 3.25 and 38.47 seconds on friday. At 10,000 claims the four searches took 8–10 ms each before chat selection. Model latency varies with load.

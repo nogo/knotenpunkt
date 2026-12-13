@@ -74,7 +74,7 @@ func (c *Client) Decide(ctx context.Context, r Request) (Result, error) {
 	if err != nil {
 		return Result{}, fmt.Errorf("decide: encode request: %w", err)
 	}
-	resp, err := c.post(ctx, body)
+	resp, err := c.post(ctx, "/v1/chat/completions", body)
 	if err != nil {
 		return Result{}, err
 	}
@@ -158,9 +158,9 @@ func read(r Request, top []token) Result {
 	return res
 }
 
-// post sends one chat request. The caller closes a successful response.
-func (c *Client) post(ctx context.Context, body []byte) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.BaseURL, "/")+"/v1/chat/completions", bytes.NewReader(body))
+// post sends one model request. The caller closes a successful response.
+func (c *Client) post(ctx context.Context, path string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.BaseURL, "/")+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("decide: %w", err)
 	}

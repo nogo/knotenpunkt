@@ -101,3 +101,6 @@ func (v View) Recall(text string, limit int, exclude ...string) []Match {
 
 // Cutoff returns the temporal filters applied to this snapshot.
 func (v View) Cutoff() Cutoff { return v.at }
+
+// Len counts the snapshot claims without copying or enumerating them.
+func (v View) Len() int { return len(v.trees[0]) + len(v.trees[1]) }

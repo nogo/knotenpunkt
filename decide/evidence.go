@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"strings"
 
 	"github.com/nogo/knotenpunkt/claim"
@@ -32,6 +33,11 @@ func (c *Client) Evidence(ctx context.Context, store *claim.Store, ns claim.Name
 
 // EvidenceIn selects supporting claims from a pinned current or historical view.
 func (c *Client) EvidenceIn(ctx context.Context, view claim.View, question string) ([]claim.Claim, error) {
+	return c.evidence(ctx, view.Claims(), view.Cutoff(), question)
+}
+
+// evidence uses the same selector for complete views and ranked subsets.
+func (c *Client) evidence(ctx context.Context, facts iter.Seq[claim.Claim], at claim.Cutoff, question string) ([]claim.Claim, error) {
 	if strings.TrimSpace(question) == "" {
 		return nil, errors.New("decide: empty question")
 	}
@@ -40,12 +46,12 @@ func (c *Client) EvidenceIn(ctx context.Context, view claim.View, question strin
 	}
 	var claims []claim.Claim
 	var prompt strings.Builder
-	for fact := range view.Claims() {
+	for fact := range facts {
 		if len(claims) >= maxFacts || len(fact.Text) > maxPrompt-prompt.Len()-len(question) {
 			return nil, ErrEvidenceLimit
 		}
 		claims = append(claims, fact)
-		if view.Cutoff().Effective != "" {
+		if at.Effective != "" {
 			fmt.Fprintf(&prompt, "%d. [effective %s] %s\n", len(claims), fact.AsOf, fact.Text)
 		} else {
 			fmt.Fprintf(&prompt, "%d. %s\n", len(claims), fact.Text)
@@ -56,7 +62,7 @@ func (c *Client) EvidenceIn(ctx context.Context, view claim.View, question strin
 	}
 	fmt.Fprintf(&prompt, "Question: %s", question)
 	instruction := selection
-	if date := view.Cutoff().Effective; date != "" {
+	if date := at.Effective; date != "" {
 		instruction += " The store has already calculated which facts applied on " + date + ". All listed facts were valid on that day. Select the facts about the requested subject."
 	}
 	return choose(ctx, c, claims, &prompt, instruction)
@@ -142,7 +148,7 @@ func choose[T any](ctx context.Context, c *Client, claims []T, prompt *strings.B
 	if err != nil {
 		return nil, fmt.Errorf("decide: encode evidence: %w", err)
 	}
-	resp, err := c.post(ctx, body)
+	resp, err := c.post(ctx, "/v1/chat/completions", body)
 	if err != nil {
 		return nil, err
 	}
