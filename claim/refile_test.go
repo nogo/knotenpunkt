@@ -600,3 +600,15 @@ func TestRefileRetriesAFailedImportBeforeTheNextMove(t *testing.T) {
 		t.Fatalf("first move lost: %v", got)
 	}
 }
+
+func TestCheckRefusesRefiledFrom(t *testing.T) {
+	s, _ := openStore(t)
+	c := sourced("The migration starts on 2026-11-03", jane)
+	if err := s.Check(acmeMig, c); err != nil {
+		t.Fatalf("valid claim refused: %v", err)
+	}
+	c.RefiledFrom = strings.Repeat("a", 64)
+	if err := s.Check(acmeMig, c); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Check accepted refiled_from: %v", err)
+	}
+}
